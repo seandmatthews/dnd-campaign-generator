@@ -553,15 +553,19 @@
     const panel = S.el(
       '<section class="panel">' +
         '<h3 class="panel-title">Sessions</h3>' +
-        '<p class="panel-note muted">After play: paste your rough notes, review the ' +
-        'suggested consequences beside their quotations, and publish the chosen ' +
-        'changes once. Notes are immutable; nothing applies without your review.</p>' +
+        '<p class="panel-note muted">After play: paste your rough notes (or load them ' +
+        'from a file), review the suggested consequences beside their quotations, and ' +
+        'publish the chosen changes once. Notes are immutable; nothing applies without ' +
+        'your review.</p>' +
         '<div class="ssn-new">' +
           '<label class="field"><span class="field-label">Title</span>' +
             '<input type="text" class="input ssn-new-title" placeholder="e.g. The treasury fire"></label>' +
           '<label class="field ssn-new-notes-field"><span class="field-label">Notes (rough is fine)</span>' +
             '<textarea class="input ssn-new-notes" rows="5" ' +
             'placeholder="The party burned the Mint&rsquo;s warehouse at the east quay…"></textarea></label>' +
+          '<label class="field ssn-new-file-field"><span class="field-label">…or load notes from a file</span>' +
+            '<input type="file" class="input ssn-new-file" ' +
+            'accept=".txt,.md,.markdown,.text,text/plain,text/markdown"></label>' +
           '<div class="inline-form">' +
             '<button type="button" class="btn btn-primary ssn-new-btn">Save session</button>' +
             '<span class="muted form-note">Saving needs no API key. The event week defaults to the current simulation week.</span>' +
@@ -626,6 +630,34 @@
       } catch (err) {
         errBox.textContent = (err && err.error) || 'Could not save the session.';
         btn.disabled = false; // a failed save can be retried
+      }
+    });
+
+    // The CLI import's file path, in-app (seam W6): the picker reads the
+    // file client-side into the notes field, so the save POST is exactly
+    // the pasted-notes flow — button and CLI produce the same session
+    // record. Nothing uploads until Save; nothing is applied at all.
+    panel.querySelector('.ssn-new-file').addEventListener('change', async (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        if (!text.trim()) {
+          errBox.textContent = file.name + ' is empty — nothing to load.';
+          return;
+        }
+        panel.querySelector('.ssn-new-notes').value = text;
+        const title = panel.querySelector('.ssn-new-title');
+        if (!title.value.trim()) {
+          const stem = file.name.replace(/\.[^.]+$/, '')
+            .replace(/[-_]+/g, ' ').trim();
+          if (stem) title.value = stem;
+        }
+        errBox.textContent = '';
+        S.toast('Loaded ' + file.name + ' into the notes field — review it, ' +
+          'then Save session.', 'ok');
+      } catch (err) {
+        errBox.textContent = 'Could not read ' + file.name + '.';
       }
     });
   }

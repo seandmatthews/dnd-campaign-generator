@@ -209,6 +209,53 @@ async function main() {
       'the failure toast names the blocker');
     return null;
   });
+
+  await ok('loading a notes file fills the notes field and prefills the title', async () => {
+    resetFetch([
+      { method: 'GET', match: (u) => /\/sessions$/.test(u),
+        reply: () => ({ sessions: [] }) }
+    ]);
+    const sec = await renderTab();
+    const input = sec.querySelector('.ssn-new-file');
+    assert.ok(input, 'the file picker rendered');
+    input.files = [{ name: 'week-3-toll-bridge.md',
+      text: () => Promise.resolve('The party seized the toll bridge.') }];
+    input.fire('change');
+    await flush();
+    assert.strictEqual(sec.querySelector('.ssn-new-notes').value,
+      'The party seized the toll bridge.',
+      'the notes field holds the file text');
+    assert.strictEqual(sec.querySelector('.ssn-new-title').value,
+      'week 3 toll bridge',
+      'the title prefilled from the filename stem');
+    return null;
+  });
+
+  await ok('the loaded notes save through the same POST as pasted notes', async () => {
+    resetFetch([
+      { method: 'GET', match: (u) => /\/sessions$/.test(u),
+        reply: () => ({ sessions: [] }) },
+      { method: 'POST', match: (u) => /\/sessions$/.test(u),
+        reply: () => ({ session_id: 's-2', title: 'week 3 toll bridge',
+          event_week: 3, revision: 1 }) }
+    ]);
+    const sec = await renderTab();
+    const input = sec.querySelector('.ssn-new-file');
+    input.files = [{ name: 'week-3-toll-bridge.md',
+      text: () => Promise.resolve('The party seized the toll bridge.') }];
+    input.fire('change');
+    await flush();
+    sec.querySelector('.ssn-new-btn').click();
+    await flush();
+    const post = log.find((e) => e.method === 'POST' && /\/sessions$/.test(e.url));
+    assert.ok(post, 'the save POSTed');
+    assert.deepStrictEqual(post.body,
+      { title: 'week 3 toll bridge', notes: 'The party seized the toll bridge.' },
+      'the same endpoint the CLI import drives, with the same fields');
+    assert.ok(toasts().some((t) => /Session saved/.test(t)),
+      'the save toast fired');
+    return null;
+  });
 }
 
 main().then(() => {

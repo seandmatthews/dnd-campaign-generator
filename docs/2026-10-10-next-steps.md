@@ -1,8 +1,10 @@
 # Atlas seam — core-side next steps
 
-**Status:** plan (2026-10-10) — and the plan landed 2026-10-10..12: W1, W4,
-W5 shipped as core tickets 48, 47, 50; W2 and W3 are implemented (tickets
-49, 46) with their final live verifies pending. The items below are the
+**Status:** plan (2026-10-10) — the plan landed 2026-10-10..12: W1, W4, W5
+shipped as core tickets 48, 47, 50, and W2/W3 as tickets 49, 46 (their
+Atlas-side live verifies were retired by the 2026-10-26 ruling — Atlas
+boxes retired, table issues moved to the companion repo). W6 shipped
+2026-11-18 (below). The items below are the
 seam work items that live in
 THIS repo after the residency ruling — what stays here, why, what each one
 ships, and how it interlocks with the companion repo.
@@ -117,6 +119,14 @@ whatever doc governs companion notes.
 **Verify:** none code-side; it is a documented invariant.
 
 ### W6 — (optional, later) Sessions-tab "import notes" button
+
+**Shipped 2026-11-18** (no ticket — the obvious-fixes ruling): the
+Sessions tab's new-session form gained a "…or load notes from a file"
+picker that reads the file client-side into the notes field, prefills the
+title from the filename stem, and saves through the same endpoint the CLI
+import drives — button and CLI produce the same session record (verified
+live against a scratch campaign; `test_sessions_tab.cjs` covers the DOM
+path).
 
 **What:** a button over the existing `session_notes.py import` flow; zero
 new machinery. Build only if the CLI feels heavy after two real sessions
