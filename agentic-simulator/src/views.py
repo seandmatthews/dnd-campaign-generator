@@ -174,6 +174,28 @@ def faction_view(state, faction_id):
     return view
 
 
+def public_facts(state):
+    """The world-public facts the chronicler may ground prose in — the
+    narration sibling of facts_for. Same discipline: current facts only
+    (superseded wording never resurrects), and faction-addressed or dm_only
+    facts never cross. The boundary here is publication, not fog-of-war:
+    chronicle prose becomes canon the GM may hand out, so a secret must
+    not be able to leak through the narrator. A campaign with no knowledge
+    section simply narrates without them."""
+    out = []
+    for fact in state.get("knowledge") or []:
+        if not isinstance(fact, dict):
+            continue
+        if fact.get("visibility") != "public":
+            continue
+        if fact.get("status") not in (None, "current"):
+            continue
+        text = str(fact.get("text") or "").strip()
+        if text:
+            out.append({"id": fact.get("id"), "text": text})
+    return out
+
+
 def main(argv):
     """`python src/views.py <faction_id> [--state PATH]`: print the view as
     YAML; 0 known faction, 2 unknown faction or bad args, 1 unreadable state."""

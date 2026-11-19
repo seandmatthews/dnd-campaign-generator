@@ -128,6 +128,47 @@ def test_chronicle_rerun_never_overwrites():
     print("  chronicle: same-week reruns never overwrite  OK")
 
 
+def test_chronicle_narration_grounding():
+    """The chronicler's prompt is grounded beyond the bare ledger: species
+    rides beside goal/resources in the faction summary (legacy factions
+    without species stay null-free), and the narration facts are the
+    world-PUBLIC knowledge only — dm_only secrets never cross into prose
+    that becomes published canon."""
+    captured = {}
+
+    def fake_narrate(place_label, week, outcomes, summary, facts=()):
+        captured["summary"] = summary
+        captured["facts"] = list(facts)
+        return "TITLE: The Quiet Week\nNothing happened."
+
+    saved_narrate = tick.llm.narrate_week
+    tick.llm.narrate_week = fake_narrate
+    with tempfile.TemporaryDirectory() as d:
+        original_dir = tick.CHRONICLE_DIR
+        tick.CHRONICLE_DIR = pathlib.Path(d)
+        try:
+            s = state(9, [faction("a")])
+            s["factions"][0]["species"] = "dwarven"
+            s["factions"].append(faction("b"))  # legacy: no species field
+            s["knowledge"] = [
+                {"id": "fact-1", "text": "The pass snows shut by autumn.",
+                 "visibility": "public", "known_to": []},
+                {"id": "fact-2", "text": "DM only: the debt is forged.",
+                 "visibility": "dm_only", "known_to": []},
+            ]
+            write_chronicle(s, 9, [])
+        finally:
+            tick.CHRONICLE_DIR = original_dir
+            tick.llm.narrate_week = saved_narrate
+    assert "species: dwarven" in captured["summary"]
+    assert captured["summary"].count("species") == 1, \
+        "the legacy faction carries no null species key"
+    fact_texts = " ".join(f["text"] for f in captured["facts"])
+    assert "The pass snows shut by autumn." in fact_texts
+    assert "the debt is forged" not in fact_texts
+    print("  chronicle: narration grounded on species + public facts  OK")
+
+
 def test_chronicle_without_title_gets_fallback_slug():
     saved_narrate = tick.llm.narrate_week
     tick.llm.narrate_week = lambda *a, **k: "No title line here."

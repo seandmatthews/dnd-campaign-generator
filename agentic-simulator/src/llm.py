@@ -543,10 +543,14 @@ def propose(view, template_text, actor_id):
     raise RuntimeError(f"proposal for {actor_id} failed twice: {last_error}")
 
 
-def narrate_week(place_label, week, outcomes, state_summary):
+def narrate_week(place_label, week, outcomes, state_summary, public_facts=()):
     """The chronicle's prose section — constrained to what the state backs.
     place_label names the simulated places ("Tasospon", or a multi-place
-    campaign's "Tasospon, Harmouth, and the Kingdom of Skyleia")."""
+    campaign's "Tasospon, Harmouth, and the Kingdom of Skyleia").
+    public_facts are the world-public knowledge facts (views.public_facts):
+    they may color the telling — terrain, weather, ancestry, mood — but are
+    never recited; dm_only secrets never reach this prompt (the chronicle
+    becomes published canon)."""
     ledger = "\n".join(
         f"- week {o.get('week', week)} / {o['actor']}: "
         f"{'SUCCEEDED' if o['success'] else 'FAILED'}"
@@ -554,13 +558,21 @@ def narrate_week(place_label, week, outcomes, state_summary):
         f", margin {o['margin']:+d} — \"{o['action']}\""
         for o in outcomes
     )
+    facts_note = " and the public facts of the world" if public_facts else ""
+    facts_block = ""
+    if public_facts:
+        facts_block = ("WHAT THE WORLD PUBLICLY KNOWS:\n"
+                       + "\n".join(f"- {f['text']}" for f in public_facts)
+                       + "\n\n")
     prompt = f"""You are the chronicler of {place_label}. Write 250-350 words of chronicle
 for week {week}, past tense, concrete and dry-witted, for a game master to review.
 
 You may ONLY state things that follow from this ledger of resolved actions and
-this summary of the factions. Invent no new facts, no new characters,
-no dialogue. Do not resolve anything further. Slop is regression to the mean:
-no prophecies, no ancient evils, no tavern meetings, no "little did they know".
+this summary of the factions{facts_note}. Invent no new facts, no new characters,
+no dialogue. Do not resolve anything further. The facts, when present, color the
+telling — terrain, weather, ancestry, mood — they are never recited. Slop is
+regression to the mean: no prophecies, no ancient evils, no tavern meetings,
+no "little did they know".
 
 LEDGER OF THE WEEK:
 {ledger}
@@ -568,5 +580,5 @@ LEDGER OF THE WEEK:
 FACTION STATE SUMMARY:
 {state_summary}
 
-End with a single line "TITLE: <3-6 word title>" for the chronicle file."""
+{facts_block}End with a single line "TITLE: <3-6 word title>" for the chronicle file."""
     return complete(prompt, temperature=0.9, max_tokens=6144)

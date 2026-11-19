@@ -90,6 +90,36 @@ def test_facts_visibility_public_restricted_and_dm_only():
     assert "facts_you_know" not in views.faction_view(bare, "mint")
 
 
+def test_public_facts_chronicler_boundary():
+    """The narration sibling of facts_for: the chronicler grounds prose in
+    current PUBLIC facts only. The boundary is publication, not fog-of-war
+    — chronicle prose becomes published canon, so dm_only and
+    faction-addressed secrets must not be able to leak through the
+    narrator, and superseded wording never resurrects. A campaign with no
+    knowledge section simply narrates without them."""
+    state = mini_state()
+    state["knowledge"] = [
+        {"id": "fact-1", "text": "The bridge burned.",
+         "visibility": "public", "known_to": []},
+        {"id": "fact-2", "text": "Mint secret: the debt is forged.",
+         "visibility": "restricted", "known_to": ["mint"]},
+        {"id": "fact-3", "text": "DM only note.", "visibility": "dm_only",
+         "known_to": []},
+        {"id": "fact-4", "text": "Old wording of the bridge fact.",
+         "visibility": "public", "known_to": [], "status": "superseded"},
+        "not a dict",
+        {"id": "fact-5"},  # present but textless
+    ]
+    texts = " ".join(f["text"] for f in views.public_facts(state))
+    assert "The bridge burned." in texts
+    assert "the debt is forged" not in texts
+    assert "DM only note" not in texts
+    assert "Old wording" not in texts
+
+    bare = mini_state()
+    assert views.public_facts(bare) == []
+
+
 def test_rumors_window_keeps_recent_and_counts_the_omitted():
     """The prompt-growth fix: the view carries rumors heard inside
     RUMOR_WINDOW_WEEKS plus an honest `older_rumors_not_shown` count (the

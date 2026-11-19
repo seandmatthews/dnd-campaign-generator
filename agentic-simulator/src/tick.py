@@ -68,6 +68,7 @@ import llm
 import projects
 import rumors
 import scheduler
+import views
 import consistency
 import resolve
 from store import (DATA_ROOT, RESOURCE_LEVELS, STATE_FILE, HomeLockBusy,
@@ -508,13 +509,19 @@ def _free_chronicle_path(week, slug):
 def write_chronicle(state, week, outcomes, held=(), projects_report=None):
     CHRONICLE_DIR.mkdir(parents=True, exist_ok=True)
     place_label = place_label_of(state)
-    summary = yaml.safe_dump(
-        {f["id"]: {"goal": f["goal"], "resources": f["resources"]}
-         for f in state["factions"]},
-        sort_keys=False, allow_unicode=True,
-    )
+    summaries = {}
+    for f in state["factions"]:
+        entry = {"goal": f["goal"], "resources": f["resources"]}
+        # Ancestry rides beside goal/resources: the chronicler narrates
+        # factions it cannot otherwise see. Legacy factions omit species —
+        # never a null in the prompt (views.py's rule).
+        if f.get("species"):
+            entry["species"] = str(f["species"])
+        summaries[f["id"]] = entry
+    summary = yaml.safe_dump(summaries, sort_keys=False, allow_unicode=True)
     try:
-        prose = llm.narrate_week(place_label, week, outcomes, summary)
+        prose = llm.narrate_week(place_label, week, outcomes, summary,
+                                 views.public_facts(state))
     except Exception as e:  # noqa: BLE001 — the ledger below is the record
         print(f"[live] narration failed, chronicle carries the ledger only: {e}",
               file=sys.stderr)
