@@ -427,3 +427,33 @@ def test_campaign_system_check_nonstring_is_the_only_wrongness(
     assert c["ok"] is False and c["required"] is False
     assert "not a plain string" in c["detail"]
     assert "system: icrpg" in (c["fix"] or "")
+
+
+def test_doctor_redacts_url_credentials(monkeypatch):
+    """Ticket 76: sanitize_url strips user:pass@ and query tokens in doctor
+    and run_record_identity."""
+    import doctor
+    import engines
+    import llm_client
+    import urllib.request
+
+    class _OkResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1): return b'{"ok":true}'
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _OkResp())
+    ok, detail, _ = doctor.probe_llm(
+        "k", url="https://user:supersecret@api.example/v1/chat/completions?api_key=tok123",
+        model="m")
+    assert ok is True
+    assert "supersecret" not in detail
+    assert "tok123" not in detail
+    assert "https://api.example/v1/chat/completions" in detail
+
+    monkeypatch.setattr(
+        llm_client, "resolve_config",
+        lambda: {"key": "k", "model": "m",
+                 "url": "https://u:pw@host.example/v1/chat/completions?k=9"})
+    rec = engines.run_record_identity("sim")
+    assert rec["base_url"] == "https://host.example/v1/chat/completions"

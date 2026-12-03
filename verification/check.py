@@ -18,6 +18,7 @@ verdict. Nothing here blocks anything; the DM decides.
 """
 
 import argparse
+import http.client
 import json
 import os
 import pathlib
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -290,35 +292,69 @@ def read_env_file(path=None):
     return out
 
 
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _check_http_url(url):
+    p = urllib.parse.urlsplit(str(url or ""))
+    if p.scheme.lower() not in ("http", "https") or not p.netloc:
+        raise RuntimeError(
+            "unsupported LLM_BASE_URL scheme (only http:// and https:// "
+            "are allowed)")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_p = urllib.parse.urlsplit(req.full_url)
+        new_p = urllib.parse.urlsplit(new_req.full_url)
+        if (old_p.scheme.lower(), old_p.hostname, old_p.port) != (
+                new_p.scheme.lower(), new_p.hostname, new_p.port):
+            new_req.remove_header("Authorization")
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _urlopen(req, timeout):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _SAFE_OPENER.open(req, timeout=timeout)
+
+
 def _find_key():
-    """$ZAI_API_KEY, then the key in ~/.zcode/v2/provider_config.json.
-    Rule 1 is the coding-plan key: scan rules 1..n, rule 0 LAST — the same
-    order as the twins, so all three clients pick the same key from one
-    provider_config.json. '' when nothing fits (resolve_config/_complete
-    turn that into the readable error at call time)."""
+    """$ZAI_API_KEY, then the key in ~/.zcode/v2/provider_config.json."""
     if os.environ.get("ZAI_API_KEY"):
         return os.environ["ZAI_API_KEY"]
     if _CONFIG.exists():
         try:
             rules = json.loads(_CONFIG.read_text(encoding="utf-8"))[
                 "config"]["providerConfigRules"]["providerRules"]
-        except (OSError, ValueError, KeyError, TypeError):
+            if not isinstance(rules, list) or not rules:
+                return ""
+            order = list(range(1, len(rules))) + [0]
+            for i in order:
+                item = rules[i]
+                if not isinstance(item, dict):
+                    continue
+                key = ((item.get("config") or {}).get("access")
+                       or {}).get("apiKey")
+                if isinstance(key, str) and key and not key.startswith("enc:"):
+                    return key
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return ""
-        order = list(range(1, len(rules))) + [0]
-        for i in order:
-            key = ((rules[i].get("config") or {}).get("access")
-                   or {}).get("apiKey")
-            if key and not key.startswith("enc:"):
-                return key
     return ""
 
 
 def resolve_config(env_file=None):
     """The effective LLM config {key, url, model} — llm.env (see
     llm.env.example), environment first, Z.ai coding-plan defaults last.
-    Raises only when a custom base URL has no model: guessing a model name
-    for a provider we were never told about is a config error before any
-    spend."""
+    Raises only when a custom base URL has no model."""
     f = read_env_file(env_file)
 
     def pick(name):
@@ -326,13 +362,15 @@ def resolve_config(env_file=None):
 
     base = pick("LLM_BASE_URL").rstrip("/")
     model = pick("LLM_MODEL")
-    if base and base != API_BASE_DEFAULT and not model:
+    is_custom_base = bool(base and base != API_BASE_DEFAULT)
+    if is_custom_base and not model:
         raise RuntimeError(
             f"LLM_BASE_URL is set to {base}, but LLM_MODEL is not — set "
             "LLM_MODEL in the environment or llm.env (see llm.env.example); "
             "the model name is provider-specific")
+    key = pick("LLM_API_KEY") or ("" if is_custom_base else _find_key())
     return {
-        "key": pick("LLM_API_KEY") or _find_key(),
+        "key": key,
         "url": (base or API_BASE_DEFAULT) + "/chat/completions",
         "model": model or MODEL,
     }
@@ -364,8 +402,7 @@ def begin_run(limit=None):
     """Reset the meter for one logical run (one check.py invocation)."""
     _BUDGET["calls"] = 0
     _BUDGET["tokens"] = 0
-    if limit is not None:
-        _BUDGET["limit"] = max(1, int(limit))
+    _BUDGET["limit"] = max(1, int(limit)) if limit is not None else (env_limit() or 24)
 
 
 def run_usage():
@@ -379,6 +416,7 @@ def _post_json(cfg, body, timeout, attempts=3):
     retries included: a failed POST burns provider time too, and an
     unmetered retry loop could spend past the ceiling. Hard HTTP errors
     raise RuntimeError carrying a body snippet."""
+    _check_http_url(cfg["url"])
     last = None
     for attempt in range(attempts):
         if _BUDGET["calls"] >= _BUDGET["limit"]:
@@ -396,8 +434,20 @@ def _post_json(cfg, body, timeout, attempts=3):
                      "Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read())
+            with _urlopen(req, timeout=timeout) as resp:
+                try:
+                    raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+                except TypeError:
+                    raw = resp.read()
+            if len(raw) > _MAX_RESPONSE_BYTES:
+                raise RuntimeError(
+                    f"provider response exceeded {_MAX_RESPONSE_BYTES} bytes")
+            try:
+                return json.loads(raw)
+            except ValueError as e:
+                snippet = raw.decode("utf-8", "replace")[:200].strip()
+                raise RuntimeError(
+                    f"provider returned non-JSON body: {snippet or e}") from e
         except urllib.error.HTTPError as e:
             try:
                 detail = e.read().decode("utf-8", "replace")[:300].strip()
@@ -414,6 +464,10 @@ def _post_json(cfg, body, timeout, attempts=3):
             raise RuntimeError(f"HTTP {e.code}: {detail}{hint}") from e
         except urllib.error.URLError as e:
             last = RuntimeError(f"network error (attempt {attempt + 1}): {e.reason}")
+            if attempt == attempts - 1:
+                raise last from e
+        except (TimeoutError, OSError, http.client.HTTPException) as e:
+            last = RuntimeError(f"stream error (attempt {attempt + 1}): {e}")
             if attempt == attempts - 1:
                 raise last from e
     raise last or RuntimeError("unreachable: retry loop exhausted")
@@ -450,15 +504,19 @@ def _complete(prompt, max_tokens=8192, max_budget=24576):
         if usage:
             _BUDGET["tokens"] += int(usage.get("total_tokens") or 0)
         choices = data.get("choices")
-        if not choices:
-            # a 200 with no choices (content filter, proxy anomaly) must
-            # not surface as a bare IndexError
+        if not isinstance(choices, list) or not choices:
             shape = sorted(data)[:6]
             raise RuntimeError(
                 f"provider returned no choices (content filter or proxy "
                 f"anomaly?); response keys: {shape}")
         choice = choices[0]
-        content = choice["message"].get("content") or ""
+        msg = choice.get("message") if isinstance(choice, dict) else None
+        if not isinstance(msg, dict):
+            raise RuntimeError(
+                "provider choice carried no message object (content filter "
+                "or proxy anomaly?)")
+        raw_content = msg.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
         if len(content.strip()) > len(best.strip()):
             best = content
         if choice.get("finish_reason") != "length":

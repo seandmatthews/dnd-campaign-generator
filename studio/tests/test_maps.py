@@ -237,3 +237,29 @@ def test_city_unidentifiable_destination_refuses_409(client, tmp_spine_root):
     assert r.status_code == 409
     assert "no readable name" in r.json()["error"]
     assert "maps/cities/ghost" in r.json()["error"]
+
+
+def test_world_options_resets_llm_budget(client, tmp_spine_root, monkeypatch):
+    """Ticket 76: post_world_options calls llm_client.begin_run() so repeated
+    requests on a reused FastAPI worker thread never hit BudgetExceeded."""
+    import json
+    import llm_client
+
+    calls = []
+    real_begin = llm_client.begin_run
+
+    def spy_begin(limit=None):
+        calls.append(limit)
+        return real_begin(limit=limit)
+
+    monkeypatch.setattr(llm_client, "begin_run", spy_begin)
+    monkeypatch.setattr(
+        llm_client, "complete",
+        lambda *a, **kw: json.dumps({
+            "culture_set": "highFantasy",
+            "temperature_c": {"equator": 25},
+        }))
+    r = client.post("/api/campaign/testvale/world-options",
+                    json={"premise": "A volcanic archipelago of pirates."})
+    assert r.status_code == 200, r.text
+    assert len(calls) == 1

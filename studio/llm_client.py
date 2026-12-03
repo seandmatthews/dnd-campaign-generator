@@ -28,6 +28,7 @@ endpoint hint only when actually talking to Z.ai. Token usage is logged per
 call so cost is never invisible.
 """
 
+import http.client
 import json
 import logging
 import os
@@ -35,6 +36,7 @@ import pathlib
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 _log = logging.getLogger("studio.llm")
@@ -49,6 +51,56 @@ _CONFIG = pathlib.Path.home() / ".zcode" / "v2" / "provider_config.json"
 
 # Transient statuses worth a retry: rate limit and gateway churn.
 _RETRYABLE = (429, 500, 502, 503, 504)
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB cap on one provider reply
+
+
+def sanitize_url(url: str) -> str:
+    """Strip embedded userinfo (user:pass@) and query tokens before recording
+    or displaying a provider URL."""
+    try:
+        p = urllib.parse.urlsplit(str(url or ""))
+        if not p.scheme or not p.hostname:
+            return str(url or "")
+        host = f"[{p.hostname}]" if ":" in p.hostname else p.hostname
+        netloc = f"{host}:{p.port}" if p.port else host
+        return urllib.parse.urlunsplit((p.scheme, netloc, p.path, "", ""))
+    except ValueError:
+        return str(url or "")
+
+
+def _check_http_url(url: str) -> None:
+    p = urllib.parse.urlsplit(str(url or ""))
+    if p.scheme.lower() not in ("http", "https") or not p.netloc:
+        raise RuntimeError(
+            f"unsupported LLM_BASE_URL scheme (only http:// and https:// "
+            f"are allowed): {sanitize_url(url)}")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization on cross-origin redirects so a redirected
+    endpoint can never harvest the provider API key (ticket 76)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_p = urllib.parse.urlsplit(req.full_url)
+        new_p = urllib.parse.urlsplit(new_req.full_url)
+        if (old_p.scheme.lower(), old_p.hostname, old_p.port) != (
+                new_p.scheme.lower(), new_p.hostname, new_p.port):
+            new_req.remove_header("Authorization")
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+_SAFE_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _urlopen(req, timeout):
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    return _SAFE_OPENER.open(req, timeout=timeout)
 
 
 def read_env_file(path=None):
@@ -85,13 +137,18 @@ def _find_legacy_key():
         try:
             rules = json.loads(_CONFIG.read_text(encoding="utf-8"))[
                 "config"]["providerConfigRules"]["providerRules"]
-        except (OSError, ValueError, KeyError, TypeError):
+            if not isinstance(rules, list) or not rules:
+                return ""
+            order = list(range(1, len(rules))) + [0]
+            for i in order:
+                item = rules[i]
+                if not isinstance(item, dict):
+                    continue
+                key = ((item.get("config") or {}).get("access") or {}).get("apiKey")
+                if isinstance(key, str) and key and not key.startswith("enc:"):
+                    return key
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return ""
-        order = list(range(1, len(rules))) + [0]
-        for i in order:
-            key = ((rules[i].get("config") or {}).get("access") or {}).get("apiKey")
-            if key and not key.startswith("enc:"):
-                return key
     return ""
 
 
@@ -107,13 +164,16 @@ def resolve_config(env_file=None):
 
     base = pick("LLM_BASE_URL").rstrip("/")
     model = pick("LLM_MODEL")
-    if base and base != API_BASE_DEFAULT and not model:
+    is_custom_base = bool(base and base != API_BASE_DEFAULT)
+    if is_custom_base and not model:
         raise RuntimeError(
-            f"LLM_BASE_URL is set to {base}, but LLM_MODEL is not — set "
+            f"LLM_BASE_URL is set to {sanitize_url(base)}, but LLM_MODEL is not — set "
             "LLM_MODEL in the environment or llm.env (see llm.env.example); "
             "the model name is provider-specific")
+    # Never send a legacy Z.ai key to a custom non-Z.ai LLM_BASE_URL (ticket 76).
+    key = pick("LLM_API_KEY") or ("" if is_custom_base else _find_legacy_key())
     return {
-        "key": pick("LLM_API_KEY") or _find_legacy_key(),
+        "key": key,
         "url": (base or API_BASE_DEFAULT) + "/chat/completions",
         "model": model or MODEL_DEFAULT,
     }
@@ -127,6 +187,7 @@ def _post_json(cfg, body, timeout, attempts=3):
     every attempt, retries included: a failed POST burns provider time just
     like a successful one, and an unmetered retry loop could spend past the
     ceiling with the counter still at zero."""
+    _check_http_url(cfg["url"])
     last = None
     for attempt in range(attempts):
         b = _budget()
@@ -144,8 +205,20 @@ def _post_json(cfg, body, timeout, attempts=3):
             headers={"Authorization": f"Bearer {cfg['key']}",
                      "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read())
+            with _urlopen(req, timeout=timeout) as resp:
+                try:
+                    raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+                except TypeError:
+                    raw = resp.read()
+            if len(raw) > _MAX_RESPONSE_BYTES:
+                raise RuntimeError(
+                    f"provider response exceeded {_MAX_RESPONSE_BYTES} bytes")
+            try:
+                return json.loads(raw)
+            except ValueError as e:
+                snippet = raw.decode("utf-8", "replace")[:200].strip()
+                raise RuntimeError(
+                    f"provider returned non-JSON body: {snippet or e}") from e
         except urllib.error.HTTPError as e:
             try:
                 detail = e.read().decode("utf-8", "replace")[:300].strip()
@@ -163,6 +236,10 @@ def _post_json(cfg, body, timeout, attempts=3):
             raise RuntimeError(f"HTTP {e.code}: {detail}{hint}") from e
         except urllib.error.URLError as e:
             last = RuntimeError(f"network error (attempt {attempt + 1}): {e.reason}")
+            if attempt == attempts - 1:
+                raise last from e
+        except (TimeoutError, OSError, http.client.HTTPException) as e:
+            last = RuntimeError(f"stream error (attempt {attempt + 1}): {e}")
             if attempt == attempts - 1:
                 raise last from e
     raise last or RuntimeError("unreachable: retry loop exhausted")
@@ -207,12 +284,12 @@ def _budget():
 
 def begin_run(limit=None):
     """Reset the meter for one logical run (a week, a generation job) — on
-    the calling thread."""
+    the calling thread. Always resets limit too so a prior custom limit
+    never sticks on a reused worker thread (ticket 76)."""
     b = _budget()
     b["calls"] = 0
     b["tokens"] = 0
-    if limit is not None:
-        b["limit"] = max(1, int(limit))
+    b["limit"] = max(1, int(limit)) if limit is not None else (env_limit() or 24)
 
 
 def run_usage():
@@ -237,6 +314,8 @@ def complete(prompt, model=None, temperature=0.8, timeout=300, max_tokens=6144,
             "no LLM API key found — set LLM_API_KEY in llm.env (copy "
             "llm.env.example) or in the environment; the legacy $ZAI_API_KEY "
             "and ~/.zcode/v2/provider_config.json still work too")
+    if max_tokens <= 0 or max_budget <= 0:
+        raise ValueError("max_tokens and max_budget must be positive")
     body = {
         "model": model or cfg["model"],
         "messages": [{"role": "user", "content": prompt}],
@@ -266,15 +345,19 @@ def complete(prompt, model=None, temperature=0.8, timeout=300, max_tokens=6144,
                       usage.get("prompt_tokens", "?"),
                       usage.get("completion_tokens", "?"))
         choices = data.get("choices")
-        if not choices:
-            # a 200 with no choices (content filter, proxy anomaly) must not
-            # surface as a bare IndexError job failure
+        if not isinstance(choices, list) or not choices:
             shape = sorted(data)[:6]
             raise RuntimeError(
                 f"provider returned no choices (content filter or proxy "
                 f"anomaly?); response keys: {shape}")
         choice = choices[0]
-        content = choice["message"].get("content") or ""
+        msg = choice.get("message") if isinstance(choice, dict) else None
+        if not isinstance(msg, dict):
+            raise RuntimeError(
+                "provider choice carried no message object (content filter "
+                "or proxy anomaly?)")
+        raw_content = msg.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
         if len(content.strip()) > len(best.strip()):
             best = content
         if choice.get("finish_reason") != "length":

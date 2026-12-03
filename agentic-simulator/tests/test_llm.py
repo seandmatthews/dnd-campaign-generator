@@ -701,3 +701,28 @@ if __name__ == "__main__":
     ]:
         fn()
     print("all llm tests passed")
+
+
+def test_custom_base_never_leaks_legacy_zai_key(monkeypatch, tmp_path):
+    """Ticket 76: engine resolve_config never leaks ZAI_API_KEY to a custom
+    LLM_BASE_URL, and empty providerRules never raises IndexError."""
+    import json
+    import llm
+
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setenv("ZAI_API_KEY", "zai-secret-engine")
+    monkeypatch.setenv("LLM_BASE_URL", "https://other.example/v1")
+    monkeypatch.setenv("LLM_MODEL", "other-model")
+    cfg = llm.resolve_config(env_file=tmp_path / "absent.env")
+    assert cfg["key"] == ""
+
+    # Empty providerRules returns '' cleanly
+    fake_home = tmp_path / "home"
+    p = fake_home / ".zcode" / "v2" / "provider_config.json"
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps(
+        {"config": {"providerConfigRules": {"providerRules": []}}}),
+        encoding="utf-8")
+    monkeypatch.delenv("ZAI_API_KEY", raising=False)
+    monkeypatch.setattr(llm.pathlib.Path, "home", lambda: fake_home)
+    assert llm._find_key() == ""

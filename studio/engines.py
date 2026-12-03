@@ -565,7 +565,7 @@ def run_record_identity(engine: str) -> dict:
     try:
         cfg = llm_client.resolve_config()
         rec["model"] = cfg.get("model")
-        rec["base_url"] = cfg.get("url")
+        rec["base_url"] = llm_client.sanitize_url(cfg.get("url") or "")
     except Exception:  # noqa: BLE001 — identity is best-effort, no secrets
         pass
     return rec

@@ -1,6 +1,6 @@
 # 76 — LLM client credential isolation, redirect safety, and stream/budget hardening
 
-**Status:** proposed
+**Status:** completed (2026-12-02; 65 studio + 25 simulator + check.py tests passed)
 **Priority:** P1 — Z.ai API key exfiltrated to custom `LLM_BASE_URL` and across HTTP redirects; `post_world_options` permanently exhausts thread-local budget; stream errors & empty `providerRules` crash
 **Area:** `studio/llm_client.py`, `agentic-simulator/src/llm.py`, `verification/check.py`, `studio/doctor.py`, `studio/routers/maps.py`, `studio/engines.py`
 **Found by:** adversarial review 2026-12-02
@@ -31,8 +31,15 @@
 
 ## Acceptance criteria
 
-- [ ] Setting custom `LLM_BASE_URL` with empty `LLM_API_KEY` never returns `$ZAI_API_KEY` or `~/.zcode` keys in any of the 3 clients — pinned by `studio/tests/test_llm_config.py::test_custom_base_never_leaks_legacy_zai_key` and `agentic-simulator/tests/test_llm.py::test_custom_base_never_leaks_legacy_zai_key`
-- [ ] Non-`http(s)` URLs are refused and cross-host redirects strip `Authorization` — pinned by `studio/tests/test_llm_config.py::test_scheme_and_redirect_strip_auth`
-- [ ] Mid-stream `TimeoutError`/`IncompleteRead`, HTML-200 `JSONDecodeError`, `message: null`, and empty `providerRules: []` all produce readable `RuntimeError` (never raw `IndexError`/`KeyError`/`JSONDecodeError`) — pinned by `studio/tests/test_llm_config.py::test_stream_and_malformed_response_resilience`
-- [ ] `post_world_options()` resets thread-local budget per request and `begin_run(limit=None)` resets sticky custom limits — pinned by `studio/tests/test_maps.py::test_world_options_resets_llm_budget` and `test_llm_config.py::test_begin_run_resets_custom_limit`
-- [ ] `base_url` with `user:pass@` or `?token=` is sanitized in `run_record` and `/api/doctor` — pinned by `studio/tests/test_doctor.py::test_doctor_redacts_url_credentials`
+- [x] Setting custom `LLM_BASE_URL` with empty `LLM_API_KEY` never returns `$ZAI_API_KEY` or `~/.zcode` keys in any of the 3 clients — pinned by `studio/tests/test_llm_config.py::test_custom_base_never_leaks_legacy_zai_key` and `agentic-simulator/tests/test_llm.py::test_custom_base_never_leaks_legacy_zai_key`
+- [x] Non-`http(s)` URLs are refused and cross-host redirects strip `Authorization` — pinned by `studio/tests/test_llm_config.py::test_scheme_and_redirect_strip_auth`
+- [x] Mid-stream `TimeoutError`/`IncompleteRead`, HTML-200 `JSONDecodeError`, `message: null`, and empty `providerRules: []` all produce readable `RuntimeError` (never raw `IndexError`/`KeyError`/`JSONDecodeError`) — pinned by `studio/tests/test_llm_config.py::test_stream_and_malformed_response_resilience`
+- [x] `post_world_options()` resets thread-local budget per request and `begin_run(limit=None)` resets sticky custom limits — pinned by `studio/tests/test_maps.py::test_world_options_resets_llm_budget` and `test_llm_config.py::test_begin_run_resets_custom_limit`
+- [x] `base_url` with `user:pass@` or `?token=` is sanitized in `run_record` and `/api/doctor` — pinned by `studio/tests/test_doctor.py::test_doctor_redacts_url_credentials`
+
+## Implementation notes (2026-12-02)
+
+- Restricted `_find_legacy_key()` / `_find_key()` fallback to the default Z.ai endpoint only across `studio/llm_client.py`, `agentic-simulator/src/llm.py`, and `verification/check.py`, and guarded empty/malformed `providerRules` inside `try/except`.
+- Added `_check_http_url()` (`http://`/`https://` allowlist) and `_SafeRedirectHandler` (stripping `Authorization` on cross-origin redirects) across all three clients and `studio/doctor.py:probe_llm()`, plus `sanitize_url()` for redacting embedded credentials/query tokens in `run_record_identity()` and `/api/doctor` output (also gating `doctor.probe_llm()`'s `1113` hint on `api.z.ai`).
+- Hardened `_post_json()` and `complete()`/`_complete()` to retry mid-stream `(TimeoutError, OSError, http.client.HTTPException)`, cap response reads at 16 MiB (with zero-arg fallback for test fakes), convert non-JSON 200s and malformed `choices[0].message` to readable `RuntimeError`, and validate `max_tokens > 0`.
+- Fixed `begin_run(limit=None)` to reset sticky custom limits back to `env_limit() or 24` in all three clients, and added `llm_client.begin_run()` to `studio/routers/maps.py:post_world_options()`. Updated `test_llm_config.py::test_zai_hint_only_for_zai_urls` to supply its own `LLM_API_KEY` for the custom OpenAI base URL.

@@ -682,8 +682,14 @@ def probe_llm(key, url=None, model=None):
     'Reply OK'). Returns (ok, detail, fix) with the situation classified:
     200 fine / 1113 wrong-door / 401 invalid / anything else reported as-is.
     The 1113 door-hint is Z.ai-specific, so it fires only for the Z.ai URL."""
+    import llm_client
     url = url or API_URL
     model = model or PROBE_MODEL
+    safe_url = llm_client.sanitize_url(url)
+    try:
+        llm_client._check_http_url(url)
+    except RuntimeError as e:
+        return False, str(e), f"fix LLM_BASE_URL in llm.env (use http:// or https://)"
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": "Reply OK"}],
@@ -694,11 +700,11 @@ def probe_llm(key, url=None, model=None):
         url, data=body,
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=PROBE_TIMEOUT_S) as resp:
+        with llm_client._urlopen(req, timeout=PROBE_TIMEOUT_S) as resp:
             resp.read()
         if url == API_URL:
             return True, "coding endpoint fine", None
-        return True, f"endpoint fine ({model} at {url})", None
+        return True, f"endpoint fine ({model} at {safe_url})", None
     except urllib.error.HTTPError as e:
         raw = ""
         try:
@@ -713,7 +719,7 @@ def probe_llm(key, url=None, model=None):
                 or (err.get("code") if isinstance(err, dict) else None)
         except ValueError:
             pass
-        if code is not None and str(code) == "1113":
+        if "api.z.ai" in url and code is not None and str(code) == "1113":
             return False, "plan pool reachable but balance/subscription door " \
                           "wrong — use the coding endpoint", \
                    f"requests must hit {API_URL} (the studio already does); " \
@@ -723,7 +729,7 @@ def probe_llm(key, url=None, model=None):
                    "check the key in llm.env / $LLM_API_KEY, or the legacy " \
                    "ZAI_API_KEY / ~/.zcode/v2/provider_config.json"
         return False, f"endpoint returned HTTP {e.code}: {raw[:120] or e.reason}", \
-               f"check LLM_BASE_URL and LLM_MODEL in llm.env for {url}"
+               f"check LLM_BASE_URL and LLM_MODEL in llm.env for {safe_url}"
     except Exception as e:  # noqa: BLE001 — network errors are findings, not crashes
         return False, f"endpoint unreachable: {e}", "check the network, then retry"
 

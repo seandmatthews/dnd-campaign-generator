@@ -312,6 +312,7 @@ def post_world_options(name: str, body: WorldOptionsBody):
         raise HTTPException(status_code=422,
                             detail="premise must be under 2000 characters")
     try:
+        llm_client.begin_run()
         raw = _extract_json_object(llm_client.complete(
             _WORLD_OPTIONS_PROMPT + premise, temperature=0.2, max_tokens=512))
     except RuntimeError as e:

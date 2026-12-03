@@ -232,9 +232,11 @@ def test_zai_hint_only_for_zai_urls(monkeypatch, tmp_path):
         llm_client.complete("p", timeout=1)
     assert attempts[-1] == llm_client.API_BASE_DEFAULT + "/chat/completions"
 
-    # custom URL: same wire error, no Z.ai hint
+    # custom URL: same wire error, no Z.ai hint (custom URL uses its own
+    # LLM_API_KEY — legacy ZAI_API_KEY is never sent to a custom host, ticket 76)
     f = tmp_path / "llm.env"
     f.write_text("LLM_BASE_URL=https://api.openai.com/v1\n"
+                 "LLM_API_KEY=openai-k\n"
                  "LLM_MODEL=gpt-4o-mini\n", encoding="utf-8")
     monkeypatch.setattr(llm_client, "ENV_FILE", f)
     with pytest.raises(RuntimeError) as ei:
@@ -365,3 +367,121 @@ def test_post_name_begins_its_own_run_and_maps_budget_to_503(
                     json={"culture": "vesten"})
     assert r.status_code == 503 and "ceiling" in r.json()["error"]
     assert calls["begin"] == 1, "the name route begins its own (fresh) run"
+
+
+# ------------------------------------------- ticket 76: credential & stream pins
+
+
+def test_custom_base_never_leaks_legacy_zai_key(monkeypatch, tmp_path):
+    """Ticket 76: when LLM_BASE_URL points to a custom non-Z.ai host and
+    LLM_API_KEY is unset, _find_legacy_key() must NOT leak ZAI_API_KEY."""
+    import llm_client
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setenv("ZAI_API_KEY", "zai-secret-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://custom.example/v1")
+    monkeypatch.setenv("LLM_MODEL", "custom-model")
+    cfg = llm_client.resolve_config(env_file=tmp_path / "absent.env")
+    assert cfg["key"] == "", f"Z.ai key leaked to custom base: {cfg}"
+
+    # Default Z.ai base still discovers legacy key
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    cfg_default = llm_client.resolve_config(env_file=tmp_path / "absent.env")
+    assert cfg_default["key"] == "zai-secret-key"
+
+
+def test_scheme_and_redirect_strip_auth():
+    """Ticket 76: non-http(s) schemes are refused and cross-host redirects
+    strip the Authorization header."""
+    import urllib.request
+    import pytest
+    import llm_client
+
+    with pytest.raises(RuntimeError, match="unsupported LLM_BASE_URL scheme"):
+        llm_client._check_http_url("file:///etc/passwd")
+    with pytest.raises(RuntimeError, match="unsupported LLM_BASE_URL scheme"):
+        llm_client._check_http_url("ftp://example.com/v1")
+
+    handler = llm_client._SafeRedirectHandler()
+    req = urllib.request.Request(
+        "https://api.example.com/v1/chat/completions",
+        headers={"Authorization": "Bearer secret-tok",
+                 "Content-Type": "application/json"})
+    redirected = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://evil.other/steal")
+    assert redirected is not None
+    assert redirected.get_header("Authorization") is None
+    assert "Authorization" not in redirected.unredirected_hdrs
+
+    same_host = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://api.example.com/v2/chat/completions")
+    assert same_host.get_header("Authorization") == "Bearer secret-tok"
+
+
+def test_stream_and_malformed_response_resilience(monkeypatch, tmp_path):
+    """Ticket 76: mid-stream TimeoutError, HTML-200 JSONDecodeError,
+    message: null, and empty providerRules: [] raise readable RuntimeError
+    or return '' instead of raw crashes."""
+    import io
+    import json
+    import urllib.request
+    import pytest
+    import llm_client
+
+    # Empty providerRules never raises IndexError
+    cfg_file = tmp_path / "provider_config.json"
+    cfg_file.write_text(json.dumps(
+        {"config": {"providerConfigRules": {"providerRules": []}}}),
+        encoding="utf-8")
+    monkeypatch.delenv("ZAI_API_KEY", raising=False)
+    monkeypatch.setattr(llm_client, "_CONFIG", cfg_file)
+    assert llm_client._find_legacy_key() == ""
+
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+
+    # Mid-stream TimeoutError retried and turned into RuntimeError
+    class _TimeoutResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1): raise TimeoutError("read timed out")
+
+    llm_client.begin_run(limit=10)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _TimeoutResp())
+    monkeypatch.setattr(llm_client.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="stream error"):
+        llm_client.complete("hi")
+
+    # Non-JSON 200 body -> RuntimeError
+    class _HtmlResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1): return b"<html>502 Bad Gateway</html>"
+
+    llm_client.begin_run(limit=10)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _HtmlResp())
+    with pytest.raises(RuntimeError, match="non-JSON"):
+        llm_client.complete("hi")
+
+    # choices[0].message = None -> RuntimeError
+    class _NullMsgResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1): return b'{"choices":[{"message":null}]}'
+
+    llm_client.begin_run(limit=10)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _NullMsgResp())
+    with pytest.raises(RuntimeError, match="no message object"):
+        llm_client.complete("hi")
+
+
+def test_begin_run_resets_custom_limit(monkeypatch):
+    """Ticket 76: begin_run(limit=None) resets a prior custom limit back to
+    the env/default ceiling instead of letting it stick on the worker thread."""
+    import llm_client
+    monkeypatch.delenv("LLM_MAX_CALLS", raising=False)
+    llm_client.begin_run(limit=2)
+    assert llm_client.run_usage()["limit"] == 2
+    llm_client.begin_run()
+    assert llm_client.run_usage()["limit"] == 24
