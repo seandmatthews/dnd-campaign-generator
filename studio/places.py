@@ -280,9 +280,17 @@ def _page_snapshot(path: Path, expected: str | None) -> tuple[str, str, str]:
     CRLF line in an LF page must not flip the whole file) rides along so
     a byte-preserving write (ticket 10) can restore the endings the GM's
     editor wrote."""
-    data = path.read_bytes()
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        raise PlaceError(f"cannot read {path.name}: {e}")
     revision = expected or hashlib.sha256(data).hexdigest()
-    text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError as e:
+        raise PlaceError(
+            f"{path.name} is not valid UTF-8 ({e}) — fix the file encoding "
+            "before editing it through Places")
     crlf = data.count(b"\r\n")
     return text, revision, ("\r\n" if crlf > data.count(b"\n") - crlf
                             else "\n")
@@ -371,13 +379,21 @@ def registry(name: str) -> dict:
     conflicts [{id, files}] — two+ lore pages claiming one place_id
     """
     spine.require_campaign(name)
-    state = spine.load_state(name)
-    sim_places = spine.state_places(state)
     findings: list[dict] = []
+    section_errors: dict[str, str] = {}
 
     def finding(rule, level, message, source=""):
         findings.append({"rule": rule, "level": level,
                          "message": message, "source": source})
+
+    try:
+        state = spine.load_state(name)
+    except (spine.CampaignFileError, OSError, ValueError) as e:
+        state = {}
+        section_errors["simulation"] = str(e)
+        finding("places/state-unreadable", "error", str(e),
+                "simulation/state.yaml")
+    sim_places = spine.state_places(state)
 
     # --- lore pages (identity owners) ---
     lore_records = []
@@ -581,9 +597,18 @@ def registry(name: str) -> dict:
         if isinstance(ev, dict):
             unknown_ref("event", _id_list(ev.get("place_ids")),
                         "simulation/state.yaml")
-    for fact in knowledge.load(name).get("facts", []):
-        unknown_ref(f"fact '{fact.get('id')}'",
-                    _id_list(fact.get("place_ids")), knowledge.KNOWLEDGE_FILE)
+    try:
+        kb_facts = knowledge.load(name).get("facts", [])
+    except Exception as e:  # noqa: BLE001 — optional file degrades cleanly
+        kb_facts = []
+        section_errors["knowledge"] = str(e)
+        finding("places/knowledge-unreadable", "error", str(e),
+                knowledge.KNOWLEDGE_FILE)
+    for fact in kb_facts:
+        if isinstance(fact, dict):
+            unknown_ref(f"fact '{fact.get('id')}'",
+                        _id_list(fact.get("place_ids")),
+                        knowledge.KNOWLEDGE_FILE)
 
     findings.extend(_parent_cycle_findings(
         {"groups": groups, "by_id": {g["id"]: g for g in groups}}))
@@ -591,7 +616,8 @@ def registry(name: str) -> dict:
     return {"groups": groups,
             "by_id": {g["id"]: g for g in groups},
             "findings": findings,
-            "conflicts": conflicts}
+            "conflicts": conflicts,
+            "section_errors": section_errors}
 
 
 def _descendant_ids(reg: dict, root_id: str) -> list[str]:
@@ -737,13 +763,12 @@ def _faction_items(state: dict, ids: set[str]) -> list[dict]:
                         "explicit": f.get("place") is not None,
                         "source": {"file": "simulation/state.yaml",
                                    "record_id": f.get("id")}})
-        for pid in _id_list(f.get("interest_place_ids")):
-            if pid in ids:
-                out.append({"id": f.get("id"), "name": f.get("name"),
-                            "relationship": "interest", "canonical": True,
-                            "explicit": True,
-                            "source": {"file": "simulation/state.yaml",
-                                       "record_id": f.get("id")}})
+        if set(_id_list(f.get("interest_place_ids"))) & ids:
+            out.append({"id": f.get("id"), "name": f.get("name"),
+                        "relationship": "interest", "canonical": True,
+                        "explicit": True,
+                        "source": {"file": "simulation/state.yaml",
+                                   "record_id": f.get("id")}})
     return out
 
 
@@ -788,14 +813,29 @@ def _entity_items(name: str, ids: set[str]) -> list[dict]:
     return out
 
 
+_SAFE_BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _valid_bundle_id(raw) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or ".." in s or not _SAFE_BUNDLE_ID_RE.match(s):
+        return None
+    return s
+
+
 def _pending_items(name: str, ids: set[str]) -> list[dict]:
     """The one pending proposal, when its ADDED records explicitly touch the
     place — labeled pending, canonical: false, never part of canon counts."""
     pending = proposals.find_pending(name)
     if not pending:
         return []
+    pid = _valid_bundle_id(pending.get("proposal_id"))
+    if not pid:
+        return []
     diff_path = spine.campaign_dir(name) / proposals.PROPOSALS_DIR / \
-        str(pending.get("proposal_id")) / "artifacts" / "diff.json"
+        pid / "artifacts" / "diff.json"
     try:
         diff = json.loads(diff_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -828,8 +868,10 @@ def _forecast_items(name: str, ids: set[str]) -> list[dict]:
     active = forecasts.find_active(name)
     if not active:
         return []
-    bdir = spine.campaign_dir(name) / "simulation" / "forecasts" / \
-        str(active.get("forecast_id"))
+    fid = _valid_bundle_id(active.get("forecast_id"))
+    if not fid:
+        return []
+    bdir = spine.campaign_dir(name) / "simulation" / "forecasts" / fid
     out = []
     for fn in sorted(bdir.glob("week-*.yaml")):
         try:
@@ -908,6 +950,8 @@ def place_view(name: str, place_id: str, *, window: str = "recent",
     if include_descendants:
         ids = set(_descendant_ids(reg, group["id"]))
 
+    section_errors = dict(reg.get("section_errors") or {})
+
     # one byte snapshot for the events list AND the locator revision the
     # page hands out: parsing one read and hashing another could pair an
     # old event index with a newer file's revision (DND-10)
@@ -921,14 +965,15 @@ def place_view(name: str, place_id: str, *, window: str = "recent",
     else:
         state_rev = hashlib.sha256(state_data).hexdigest()
         try:
-            state = yaml.safe_load(state_data.decode("utf-8"))
+            parsed = yaml.safe_load(state_data.decode("utf-8"))
+            state = parsed if isinstance(parsed, dict) else {}
         except (yaml.YAMLError, UnicodeDecodeError) as e:
             first = str(e).splitlines()[0] if str(e) else type(e).__name__
-            raise spine.CampaignFileError(
+            state = {}
+            section_errors["simulation"] = (
                 f"state.yaml does not parse ({first}) — a hand-edit "
                 "slipped? Fix or delete the file, or restore it with "
                 "git checkout -- simulation/state.yaml")
-        state = state if isinstance(state, dict) else {}
 
     maps = list(group["maps"])
     preferred = (group.get("lore") or {}).get("preferred_map") or ""
@@ -951,9 +996,9 @@ def place_view(name: str, place_id: str, *, window: str = "recent",
                                               mention_limit, mention_offset)
     try:
         facts = _fact_items(name, ids)
-        fact_error = None
     except Exception as e:  # noqa: BLE001 — one damaged source, not the page
-        facts, fact_error = [], str(e)
+        facts = []
+        section_errors["knowledge"] = str(e)
 
     parent = reg["by_id"].get(group["parent_place_id"]) \
         if group["parent_place_id"] else None
@@ -1000,8 +1045,7 @@ def place_view(name: str, place_id: str, *, window: str = "recent",
         "mentions": mentions,
         "findings": findings,
         "counts": {"events": event_counts, "mentions": mention_counts},
-        **({"section_errors": {"knowledge": fact_error}}
-           if fact_error else {}),
+        **({"section_errors": section_errors} if section_errors else {}),
     }
 
 
@@ -1100,7 +1144,7 @@ def link(name: str, place_id: str, *, page: str | None = None,
                 "this place has no lore page — pass the page stem to "
                 "claim an existing kind: place page")
         target_file = f"lore/entities/{spine.entity_page_filename(page)}"
-        minted = True
+        minted = group["id"].startswith("page:")
     path = spine.campaign_dir(name) / Path(*target_file.split("/"))
     if not path.is_file():
         raise PlaceNotFound(f"no such entity page: {target_file}")
@@ -1136,6 +1180,7 @@ def link(name: str, place_id: str, *, page: str | None = None,
     changes = {"place_id": final_id}
     if not kind:
         changes["kind"] = "place"
+    meta.update(changes)
     result = _locked_publish(
         name, [{"path": target_file,
                 "text": _changed_page_text(raw, meta, body, changes,
@@ -1246,10 +1291,10 @@ def patch(name: str, place_id: str, *, name_: str | None = None,
                 # never the catch-all 500 the raw error mapped to
                 raise PlaceError(str(e))
             rel = target.relative_to(d.resolve()).as_posix()
-            if not rel.startswith("maps/") or not target.exists():
+            if not rel.startswith("maps/") or not target.is_file():
                 raise PlaceError(
                     f"preferred_map must be an existing campaign-relative "
-                    f"map artifact under maps/ — got '{pref}'")
+                    f"map artifact file under maps/ — got '{pref}'")
             pref = rel
         meta["preferred_map"] = pref or None
         changed.append("preferred_map")
@@ -1561,7 +1606,8 @@ def render_markdown(name: str, view: dict) -> str:
     if view["pending"]:
         lines.append("## Pending (PROPOSED — NOT CANON)")
         for item in view["pending"]:
-            lines.append(f"- {item['text'] or item.get('title')} "
+            label = item.get("text") or item.get("title") or ""
+            lines.append(f"- {label} "
                          f"(proposal {item['proposal_id']}, "
                          f"{item['proposal_kind']}, "
                          f"{item['proposal_status']})")

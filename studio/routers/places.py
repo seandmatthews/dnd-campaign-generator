@@ -22,6 +22,7 @@ from routers.common import (
     campaign_lock_nowait,
     ensure_publishable_409,
     finalize_publication,
+    publication_500,
     require_campaign,
     store_errors,
 )
@@ -114,11 +115,16 @@ def post_link(name: str, place_id: str, body: LinkBody):
                     not_found=_PLACE_NOT_FOUND), \
             campaign_lock_nowait(name, "linking place records"):
         ensure_publishable_409(name)
-        result = places.link(name, place_id, page=body.page,
-                             expected_page_revision=
-                             body.expected_page_revision)
+        try:
+            result = places.link(name, place_id, page=body.page,
+                                 expected_page_revision=
+                                 body.expected_page_revision)
+        except publication.PublicationConflictError:
+            raise
+        except publication.PublicationError as e:
+            raise publication_500("place link", e)
         if result.get("transaction"):
-            finalize_publication(
+            result["snapshot"] = finalize_publication(
                 name, result["transaction"],
                 f"campaign/{name}: link place {result.get('linked')}")
     return result
@@ -142,13 +148,18 @@ def patch_place(name: str, place_id: str, body: PatchBody):
                     not_found=_PLACE_NOT_FOUND), \
             campaign_lock_nowait(name, "updating the place"):
         ensure_publishable_409(name)
-        result = places.patch(
-            name, place_id, name_=body.name,
-            parent_place_id=body.parent_place_id, aliases=body.aliases,
-            preferred_map=body.preferred_map,
-            expected_page_revision=body.expected_page_revision)
+        try:
+            result = places.patch(
+                name, place_id, name_=body.name,
+                parent_place_id=body.parent_place_id, aliases=body.aliases,
+                preferred_map=body.preferred_map,
+                expected_page_revision=body.expected_page_revision)
+        except publication.PublicationConflictError:
+            raise
+        except publication.PublicationError as e:
+            raise publication_500("place update", e)
         if result.get("transaction"):
-            finalize_publication(
+            result["snapshot"] = finalize_publication(
                 name, result["transaction"],
                 f"campaign/{name}: patch place {place_id} "
                 f"({', '.join(result.get('patched') or [])})")
@@ -173,12 +184,17 @@ def post_association(name: str, place_id: str, body: AssociationBody):
                     not_found=_PLACE_NOT_FOUND), \
             campaign_lock_nowait(name, "updating place associations"):
         ensure_publishable_409(name)
-        result = places.associate(
-            name, place_id, source_kind=body.source_kind,
-            source_id=body.source_id, relationship=body.relationship,
-            add=body.add, expected_revision=body.expected_revision)
+        try:
+            result = places.associate(
+                name, place_id, source_kind=body.source_kind,
+                source_id=body.source_id, relationship=body.relationship,
+                add=body.add, expected_revision=body.expected_revision)
+        except publication.PublicationConflictError:
+            raise
+        except publication.PublicationError as e:
+            raise publication_500("place association", e)
         if result.get("transaction"):
-            finalize_publication(
+            result["snapshot"] = finalize_publication(
                 name, result["transaction"],
                 f"campaign/{name}: associate {body.source_kind} "
                 f"{body.source_id} -> {place_id}")

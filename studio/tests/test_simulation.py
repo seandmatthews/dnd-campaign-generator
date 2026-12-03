@@ -241,3 +241,45 @@ def test_why_passthrough_and_engine_failure_502(client, spine_root, monkeypatch,
                         lambda *a, **k: (0, ['{"lines": []}']))
     r = client.post(url, json={"week": 2, "faction": "ghosts"})
     assert r.status_code == 404
+
+
+def test_create_state_long_city_name_matches_place_id(client, spine_root):
+    """Ticket 79: post_create_state with a >80-char city name derives IDs via
+    spine.place_id() (80-char cap), matching spine.state_places() and
+    faction.place references."""
+    import spine
+    long_city = (
+        "The Grand Imperial Free Maritime Commonwealth and Citadel of "
+        "Lower Oakhaven by the Salt Marshes"
+    )
+    assert len(spine.slugify(long_city)) > 80
+    expected_id = spine.place_id(long_city)
+    assert len(expected_id) <= 80
+
+    r = client.post(
+        "/api/campaign/testvale/simulation/state",
+        json={
+            "premise": "A salt-marsh trade war.",
+            "season": "autumn",
+            "force": True,
+            "city": {"name": long_city, "population": 12000},
+            "places": [{"name": "East Quay", "kind": "district"}],
+            "factions": [
+                {
+                    "name": "Salt Guild",
+                    "goal": "Control the salt docks",
+                    "place": long_city,
+                },
+                {
+                    "name": "Quay Watch",
+                    "goal": "Keep order along East Quay",
+                    "place": "East Quay",
+                },
+            ],
+        },
+    )
+    assert r.status_code in (200, 201), r.text
+    state = spine.load_state("testvale")
+    state_place_ids = [p["id"] for p in spine.state_places(state)]
+    assert expected_id in state_place_ids, state_place_ids
+    assert state["factions"][0]["place"] == expected_id, state["factions"]

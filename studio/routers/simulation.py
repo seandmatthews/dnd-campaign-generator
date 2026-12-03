@@ -274,11 +274,11 @@ def post_create_state(name: str, body: CreateStateBody):
     # `place` live here); extras follow in the order given. A sandbox with
     # no extras keeps the legacy single-`city` state shape; one with extras
     # gets the engine's `places` list.
-    primary_id = spine.slugify(city_name)
-    if not primary_id:
+    if not spine.slugify(city_name):
         raise HTTPException(status_code=422,
                             detail=f"city name '{city_name}' has no usable "
                                    "id characters")
+    primary_id = spine.place_id(city_name)
     places: list[dict] = [dict(city, id=primary_id, kind="city")]
     names_by_id: dict[str, str] = {primary_id: city_name}
     for p in body.places:
@@ -286,11 +286,11 @@ def post_create_state(name: str, body: CreateStateBody):
         if not pname:
             raise HTTPException(status_code=422,
                                 detail="every place needs a name")
-        pid = spine.slugify(pname)
-        if not pid:
+        if not spine.slugify(pname):
             raise HTTPException(status_code=422,
                                 detail=f"place name '{pname}' has no usable "
                                        "id characters")
+        pid = spine.place_id(pname)
         if pid in names_by_id:
             raise HTTPException(
                 status_code=422,
@@ -311,16 +311,15 @@ def post_create_state(name: str, body: CreateStateBody):
         names_by_id[pid] = pname
 
     # resolve each faction's place name to the place id; blank = primary.
-    # Names are matched through the same slug the id carries, so "The Weir"
-    # and "the weir" both find it — and a typo gets the valid list, not a
-    # state the engine refuses after the spend.
+    # Names are matched through spine.place_id so "The Weir", "the weir",
+    # and >80-char names all match spine.state_places() and store._place_id().
     valid_places = ", ".join(names_by_id.values())
     for f in factions:
         want = (f.get("place") or "").strip()
         if not want:
             f.pop("place", None)
             continue
-        pid = spine.slugify(want)
+        pid = spine.place_id(want) if spine.slugify(want) else ""
         if pid not in names_by_id:
             raise HTTPException(
                 status_code=422,

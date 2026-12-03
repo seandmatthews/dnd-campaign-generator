@@ -1,6 +1,6 @@
 # 79 — Fix `places.link()` orphan UUID / silent no-op and `places.py` registry bugs
 
-**Status:** proposed
+**Status:** completed (2026-12-02)
 **Priority:** P1 — `places.link()` silently splits sim-only places into orphan UUIDs and silently drops writes on pages without frontmatter
 **Area:** `studio/places.py`, `studio/routers/places.py`, `studio/routers/simulation.py`, `studio/spine.py`
 **Found by:** adversarial review 2026-12-02
@@ -34,7 +34,20 @@
 
 ## Acceptance criteria
 
-- [ ] Linking a sim-only place (`east-quay`) to a lore page adopts `east-quay` (does not mint `place-<uuid>`) and joins them into one registry entry — pinned by `studio/tests/test_places.py::test_link_sim_only_place_adopts_sim_id`
-- [ ] Linking a frontmatter-less lore page writes `place_id` and `kind: place` to disk — pinned by `studio/tests/test_places.py::test_link_writes_frontmatter_on_plain_markdown_page`
-- [ ] `render_markdown()` succeeds with a pending `project_changes` item; `place_view()` degrades into `section_errors` on corrupt `knowledge.yaml`; `_faction_items()` deduplicates across descendants; `preferred_map` rejects directories — pinned by `studio/tests/test_places.py::test_places_degradation_markdown_dedup_and_preferred_map`
-- [ ] `post_create_state` with a >80-char city name produces matching city and `faction.place` IDs — pinned by `studio/tests/test_simulation.py::test_create_state_long_city_name_matches_place_id`
+- [x] Linking a sim-only place (`east-quay`) to a lore page adopts `east-quay` (does not mint `place-<uuid>`) and joins them into one registry entry — pinned by `studio/tests/test_places.py::test_link_sim_only_place_adopts_sim_id`
+- [x] Linking a frontmatter-less lore page writes `place_id` and `kind: place` to disk — pinned by `studio/tests/test_places.py::test_link_writes_frontmatter_on_plain_markdown_page`
+- [x] `render_markdown()` succeeds with a pending `project_changes` item; `place_view()` degrades into `section_errors` on corrupt `knowledge.yaml`; `_faction_items()` deduplicates across descendants; `preferred_map` rejects directories — pinned by `studio/tests/test_places.py::test_places_degradation_markdown_dedup_and_preferred_map`
+- [x] `post_create_state` with a >80-char city name produces matching city and `faction.place` IDs — pinned by `studio/tests/test_simulation.py::test_create_state_long_city_name_matches_place_id`
+
+## Implementation notes (2026-12-02)
+
+- `studio/places.py`:
+  - Fixed `link()` to set `minted = group["id"].startswith("page:")` on the no-lore branch so sim-only places adopt `group["id"]` instead of minting an orphan `place-<uuid>`, and applied `meta.update(changes)` before calling `_changed_page_text()` so frontmatter-less pages persist `place_id` and `kind: place`.
+  - Fixed `render_markdown()` to use `item.get("text") or item.get("title") or ""` for pending items.
+  - Wrapped `spine.load_state(name)` and `knowledge.load(name)` in `registry()` (and `state.yaml` parsing in `place_view()`) so corrupt optional files degrade into `section_errors` and findings instead of crashing `GET /places` or `GET /places/{id}`.
+  - Guarded `_page_snapshot()` against `OSError`/`UnicodeDecodeError` (`PlaceError`), deduplicated `_faction_items()` interest rows across descendants, validated `proposal_id`/`forecast_id` in `_pending_items()`/`_forecast_items()` before joining paths, and required `target.is_file()` for `preferred_map` in `patch()`.
+- `studio/routers/places.py`:
+  - Mapped `publication.PublicationError` via `publication_500` and attached `snapshot` from `finalize_publication()` on `post_link`, `patch_place`, and `post_association`.
+- `studio/routers/simulation.py`:
+  - Updated `post_create_state()` to derive place IDs with `spine.place_id(...)` (80-char cap) after validating non-empty `spine.slugify(...)`, matching `spine.state_places()` and the engine's `store._place_id()`.
+- Verified with 44 passed tests across `studio/tests/test_places.py` and `studio/tests/test_simulation.py`.

@@ -813,3 +813,123 @@ def test_cli_markdown_labels_dm_material_and_hypothetical(camp):
 
 def test_place_routes_require_campaign(client):
     assert client.get("/api/campaign/nope/places").status_code == 404
+
+
+# ------------------------------------------- Ticket 79: linking & registry
+
+
+def test_link_sim_only_place_adopts_sim_id(client, camp):
+    """Ticket 79: linking a sim-only provisional place ('east-quay') to an
+    existing lore page must adopt 'east-quay' (NOT mint place-<uuid>), joining
+    both into a single explicit registry record."""
+    d = spine.campaign_dir(camp)
+    # Add a sim-only place 'east-quay' to state.yaml and an unlinked page
+    # whose name differs so the registry keeps 'east-quay' sim-only (lore=None)
+    state = spine.load_state(camp)
+    state.setdefault("places", []).append(
+        {"id": "east-quay", "name": "East Quay", "kind": "district"})
+    spine.write_state(camp, state)
+    page = d / "lore" / "entities" / "Old Wharf.md"
+    page.write_text("---\nkind: place\n---\nA windswept quay.\n",
+                    encoding="utf-8")
+
+    # Confirm before linking that 'east-quay' is a sim-only group without lore
+    reg_before = places.registry(camp)
+    assert reg_before["by_id"]["east-quay"]["lore"] is None
+
+    r = client.post(f"/api/campaign/{camp}/places/east-quay/link",
+                    json={"page": "Old Wharf"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["linked"] == "east-quay", body
+    assert body["minted"] is False, body
+    assert "snapshot" in body
+
+    # Now east-quay is ONE explicit record owning both lore and sim
+    reg_after = places.registry(camp)
+    assert "east-quay" in reg_after["by_id"]
+    grp = reg_after["by_id"]["east-quay"]
+    assert grp["explicit"] is True
+    assert grp["lore"] is not None and grp["sim"] is not None
+    assert not any(g["id"].startswith("place-") for g in reg_after["groups"])
+
+
+def test_link_writes_frontmatter_on_plain_markdown_page(client, camp):
+    """Ticket 79: linking a hand-created lore page without YAML frontmatter
+    falls back to _page_text(meta, body, newline) and MUST persist place_id
+    and kind: place to disk (not write unchanged meta)."""
+    d = spine.campaign_dir(camp)
+    state = spine.load_state(camp)
+    state.setdefault("places", []).append(
+        {"id": "plain-dock", "name": "Plain Dock", "kind": "district"})
+    spine.write_state(camp, state)
+    page = d / "lore" / "entities" / "Plain Dock.md"
+    page.write_text("# Plain Dock\nJust prose, no frontmatter.\n",
+                    encoding="utf-8")
+
+    r = client.post(f"/api/campaign/{camp}/places/plain-dock/link",
+                    json={"page": "Plain Dock"})
+    assert r.status_code == 200, r.text
+    assert r.json()["linked"] == "plain-dock"
+
+    written = page.read_text(encoding="utf-8")
+    assert "place_id: plain-dock" in written, written
+    assert "kind: place" in written, written
+    assert "Just prose, no frontmatter." in written, written
+
+
+def test_places_degradation_markdown_dedup_and_preferred_map(client, camp):
+    """Ticket 79:
+    1. render_markdown() handles pending project items (title, no text).
+    2. place_view() degrades into section_errors on corrupt knowledge.yaml.
+    3. _faction_items() deduplicates interest rows across descendants.
+    4. patch(preferred_map=...) rejects directories under maps/.
+    """
+    d = spine.campaign_dir(camp)
+
+    # 1. render_markdown() with a pending project (has 'title', no 'text')
+    view = places.place_view(camp, "ferry-crossing")
+    view["pending"] = [{
+        "kind": "project", "title": "Reinforce the Ferry Pier",
+        "faction_id": "ferrymen", "relationship": "operates_at",
+        "canonical": False, "hypothetical": False,
+        "proposal_id": "prop-1", "proposal_kind": "week",
+        "proposal_status": "pending",
+    }]
+    md = places.render_markdown(camp, view)
+    assert "Reinforce the Ferry Pier" in md
+
+    # 3. _faction_items() deduplicates across descendant places
+    state = {
+        "places": [
+            {"id": "parent-p", "name": "Parent", "kind": "city"},
+            {"id": "child-1", "name": "Child 1", "kind": "district"},
+            {"id": "child-2", "name": "Child 2", "kind": "district"},
+        ],
+        "factions": [{
+            "id": "guild", "name": "Guild", "place": "other",
+            "interest_place_ids": ["child-1", "child-2"],
+        }],
+    }
+    items = places._faction_items(state, {"parent-p", "child-1", "child-2"})
+    interest_rows = [it for it in items if it["relationship"] == "interest"]
+    assert len(interest_rows) == 1, interest_rows
+
+    # 4. preferred_map rejects directories under maps/
+    (d / "maps" / "cities").mkdir(parents=True, exist_ok=True)
+    r_dir = client.patch(
+        f"/api/campaign/{camp}/places/ferry-crossing",
+        json={"preferred_map": "maps/cities"})
+    assert r_dir.status_code == 422, r_dir.text
+
+    # 2. Corrupt knowledge.yaml degrades into section_errors instead of 422
+    import knowledge
+    kb_path = d / knowledge.KNOWLEDGE_FILE
+    kb_path.parent.mkdir(parents=True, exist_ok=True)
+    kb_path.write_text("facts: [\nbad yaml: :::\n", encoding="utf-8")
+    r_list = client.get(f"/api/campaign/{camp}/places")
+    assert r_list.status_code == 200, r_list.text
+    r_view = client.get(f"/api/campaign/{camp}/places/ferry-crossing")
+    assert r_view.status_code == 200, r_view.text
+    assert "knowledge" in (r_view.json().get("section_errors") or {}), \
+        r_view.json()
