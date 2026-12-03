@@ -40,15 +40,19 @@
       const btn = S.el('<button type="button" class="btn fact-reveal">' +
         (revealed ? 'Re-reveal (no-op)' : 'Reveal to party') + '</button>');
       btn.addEventListener('click', async () => {
+        if (btn.disabled) return;
+        const camp = S.state.campaign;
         btn.disabled = true;
         inlineErr.textContent = '';
         try {
-          await S.api(S.campUrl('/knowledge/' + encodeURIComponent(fact.id) +
-                                '/reveal'), { method: 'POST', body: {} });
+          await S.api('/api/campaign/' + encodeURIComponent(camp) + '/knowledge/' +
+                      encodeURIComponent(fact.id) + '/reveal', { method: 'POST', body: {} });
           S.toast('Revealed to the party — it is in the handout now.', 'ok');
-          S.showTab('knowledge');
+          S.rerenderIfCurrent('knowledge', camp);
         } catch (err) {
-          inlineErr.textContent = (err && err.error) ? err.error : 'Reveal failed.';
+          if (S.state.campaign === camp) {
+            inlineErr.textContent = (err && err.error) ? err.error : 'Reveal failed.';
+          }
           btn.disabled = false;
         }
       });
@@ -57,17 +61,20 @@
     if (current && revealedIds.has(String(fact.id))) {
       const btn = S.el('<button type="button" class="btn btn-danger fact-revoke">Revoke</button>');
       btn.addEventListener('click', () => {
-        if (!armed(btn)) return;
+        if (btn.disabled || !armed(btn)) return;
+        const camp = S.state.campaign;
         btn.disabled = true;
         inlineErr.textContent = '';
-        S.api(S.campUrl('/knowledge/' + encodeURIComponent(fact.id) + '/revoke'),
-              { method: 'POST' })
+        S.api('/api/campaign/' + encodeURIComponent(camp) + '/knowledge/' +
+              encodeURIComponent(fact.id) + '/revoke', { method: 'POST' })
           .then(() => {
             S.toast('Revoked — the handout no longer contains it.', 'ok');
-            S.showTab('knowledge');
+            S.rerenderIfCurrent('knowledge', camp);
           })
           .catch((err) => {
-            inlineErr.textContent = (err && err.error) ? err.error : 'Revoke failed.';
+            if (S.state.campaign === camp) {
+              inlineErr.textContent = (err && err.error) ? err.error : 'Revoke failed.';
+            }
             btn.disabled = false;
           });
       });
@@ -76,16 +83,20 @@
     if (fact.stale && fact.source_file) {
       const btn = S.el('<button type="button" class="btn fact-reconcile">Reconcile (I read the new source)</button>');
       btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        const camp = S.state.campaign;
         btn.disabled = true;
         inlineErr.textContent = '';
-        S.api(S.campUrl('/knowledge/' + encodeURIComponent(fact.id) + '/reconcile'),
-              { method: 'POST' })
+        S.api('/api/campaign/' + encodeURIComponent(camp) + '/knowledge/' +
+              encodeURIComponent(fact.id) + '/reconcile', { method: 'POST' })
           .then(() => {
             S.toast('Reconciled — staleness cleared, text unchanged.', 'ok');
-            S.showTab('knowledge');
+            S.rerenderIfCurrent('knowledge', camp);
           })
           .catch((err) => {
-            inlineErr.textContent = (err && err.error) ? err.error : 'Reconcile failed.';
+            if (S.state.campaign === camp) {
+              inlineErr.textContent = (err && err.error) ? err.error : 'Reconcile failed.';
+            }
             btn.disabled = false;
           });
       });
@@ -103,8 +114,11 @@
         btn.disabled = true;
         const cancel = () => { form.remove(); btn.disabled = false; };
         form.querySelector('.supersede-cancel').addEventListener('click', cancel);
+        const submitBtn = form.querySelector('button[type="submit"]');
         form.addEventListener('submit', async (ev) => {
           ev.preventDefault();
+          if (submitBtn && submitBtn.disabled) return;
+          const camp = S.state.campaign;
           const body = {
             text: form.querySelector('.supersede-text').value,
             visibility: readVisibility(form),
@@ -112,13 +126,18 @@
           };
           const errBox = form.querySelector('.form-error');
           errBox.innerHTML = '';
+          if (submitBtn) submitBtn.disabled = true;
           try {
-            await S.api(S.campUrl('/knowledge/' + encodeURIComponent(fact.id) +
-                                  '/supersede'), { method: 'POST', body: body });
+            await S.api('/api/campaign/' + encodeURIComponent(camp) + '/knowledge/' +
+                        encodeURIComponent(fact.id) + '/supersede',
+                        { method: 'POST', body: body });
             S.toast('Superseded — the old fact is kept for provenance.', 'ok');
-            S.showTab('knowledge');
+            S.rerenderIfCurrent('knowledge', camp);
           } catch (err) {
-            errBox.appendChild(S.errorPanel(err));
+            if (S.state.campaign === camp) {
+              errBox.appendChild(S.errorPanel(err));
+            }
+            if (submitBtn) submitBtn.disabled = false;
           }
         });
         host.insertAdjacentElement('afterend', form);
@@ -333,9 +352,10 @@
         .split(',').map((s) => s.trim()).filter(Boolean);
       const weekRaw = form.querySelector('.fact-week').value.trim();
       const weekNum = Number(weekRaw);
+      const camp = S.state.campaign;
       btn.disabled = true;
       try {
-        await S.api(S.campUrl('/knowledge'), {
+        await S.api('/api/campaign/' + encodeURIComponent(camp) + '/knowledge', {
           method: 'POST',
           body: {
             text: form.querySelector('.fact-text').value,
@@ -346,9 +366,11 @@
           }
         });
         S.toast('Fact recorded and compiled where its visibility allows.', 'ok');
-        S.showTab('knowledge');
+        S.rerenderIfCurrent('knowledge', camp);
       } catch (err) {
-        errBox.appendChild(S.errorPanel(err));
+        if (S.state.campaign === camp) {
+          errBox.appendChild(S.errorPanel(err));
+        }
         btn.disabled = false; // a failed record can be retried
       }
     });
@@ -397,12 +419,15 @@
      persistent line in the panel, linked to the written file, and the
      line survives tab re-renders via sessionStorage keyed by campaign. */
 
-  const PREP_STORE_KEY = 'studio-prep-last';
+  function prepStoreKey(camp) {
+    return 'studio-prep-last.' + (camp || '');
+  }
 
-  function readPrepStore() {
+  function readPrepStore(camp) {
+    const target = camp || S.state.campaign;
     try {
-      const rec = JSON.parse(sessionStorage.getItem(PREP_STORE_KEY));
-      return (rec && rec.camp === S.state.campaign) ? rec : null;
+      const rec = JSON.parse(sessionStorage.getItem(prepStoreKey(target)));
+      return (rec && rec.camp === target) ? rec : null;
     } catch (_) { return null; }
   }
 
@@ -499,22 +524,28 @@
       p.appendChild(document.createTextNode(line.slice(at + rec.file.length)));
       prepStatus.appendChild(p);
     }
-    renderPrepLine(readPrepStore());
+    const camp = S.state.campaign;
+    renderPrepLine(readPrepStore(camp));
 
+    let loadSeq = 0;
     async function load() {
+      const seq = ++loadSeq;
       body.innerHTML = '';
       body.appendChild(S.loading('Building…'));
       const q = '?since_week=' + encodeURIComponent(since.value || '0') +
         (focus.value.trim() ? '&focus=' + encodeURIComponent(focus.value.trim()) : '');
-      mdLink.setAttribute('href', S.campUrl('/briefing/markdown' + q));
+      const base = '/api/campaign/' + encodeURIComponent(camp);
+      mdLink.setAttribute('href', base + '/briefing/markdown' + q);
       let doc;
       try {
-        doc = await S.api(S.campUrl('/briefing' + q));
+        doc = await S.api(base + '/briefing' + q);
       } catch (err) {
+        if (seq !== loadSeq || S.state.campaign !== camp) return;
         body.innerHTML = '';
         body.appendChild(S.errorPanel(err, 'The briefing could not be built.'));
         return;
       }
+      if (seq !== loadSeq || S.state.campaign !== camp) return;
       body.innerHTML = '';
       const note = (doc.total) + ' item' + (doc.total === 1 ? '' : 's') +
         ((doc.omitted > 0) ? ' — showing ' + doc.shown + ', ' + doc.omitted +
@@ -535,6 +566,7 @@
     panel.querySelector('.briefing-prep').addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
       if (btn.disabled) return;
+      const prepCamp = S.state.campaign;
       btn.disabled = true;
       const idleLabel = btn.textContent;
       btn.textContent = 'Writing prep…';
@@ -546,26 +578,29 @@
         'compiling the briefing into one vault file, then committing the ' +
         'history snapshot. A few seconds.</p>'));
       try {
-        const out = await S.api(S.campUrl('/prep?since_week=' +
-          encodeURIComponent(since.value || '0')), { method: 'POST', body: {} });
+        const out = await S.api('/api/campaign/' + encodeURIComponent(prepCamp) +
+          '/prep?since_week=' + encodeURIComponent(since.value || '0'),
+          { method: 'POST', body: {} });
         const snap = out.snapshot || {};
         const rec = {
-          camp: S.state.campaign,
+          camp: prepCamp,
           file: out.file,
           committed: snap.state === 'committed',
           at: Date.now()
         };
         try {
-          sessionStorage.setItem(PREP_STORE_KEY, JSON.stringify(rec));
+          sessionStorage.setItem(prepStoreKey(prepCamp), JSON.stringify(rec));
         } catch (_) {}
-        renderPrepLine(rec);
+        if (S.state.campaign === prepCamp) renderPrepLine(rec);
         S.toast('Wrote ' + out.file + ' into the vault' +
           (rec.committed ? ' — snapshot ' + snap.commit + ' committed.' : '.') +
           ' A re-run never overwrites it.', 'ok');
       } catch (err) {
-        prepStatus.innerHTML = '';
-        prepStatus.appendChild(S.errorPanel(err, 'The prep write failed — ' +
-          'check the vault (lore/prep/) before re-clicking.'));
+        if (S.state.campaign === prepCamp) {
+          prepStatus.innerHTML = '';
+          prepStatus.appendChild(S.errorPanel(err, 'The prep write failed — ' +
+            'check the vault (lore/prep/) before re-clicking.'));
+        }
         S.toast('Prep could not be written' +
           (err && err.error ? ': ' + err.error : '') + '.', 'error');
       } finally {
@@ -634,6 +669,7 @@
     const factPrefill = S.state.factPrefill || null;
     delete S.state.factPrefill;
 
+    const camp = S.state.campaign;
     const root = S.el('<div class="tab-root"></div>');
     container.appendChild(root);
 
@@ -644,14 +680,21 @@
     let factions = [];
     let simReadError = null;
     try {
-      const sim = await S.api(S.campUrl('/simulation'));
+      const sim = await S.api('/api/campaign/' + encodeURIComponent(camp) + '/simulation');
       factions = (sim && Array.isArray(sim.factions)) ? sim.factions : [];
     } catch (err) {
       simReadError = err;
     }
+    if (S.state.campaign !== camp) return;
 
-    root.appendChild(await factsPanel(factions, simReadError, factPrefill));
-    root.appendChild(await briefingPanel());
-    root.appendChild(await disclosurePanel());
+    const fp = await factsPanel(factions, simReadError, factPrefill);
+    if (S.state.campaign !== camp) return;
+    root.appendChild(fp);
+    const bp = await briefingPanel();
+    if (S.state.campaign !== camp) return;
+    root.appendChild(bp);
+    const dp = await disclosurePanel();
+    if (S.state.campaign !== camp) return;
+    root.appendChild(dp);
   };
 }());

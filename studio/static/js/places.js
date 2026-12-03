@@ -73,16 +73,21 @@
       if (!p.explicit && !p.conflict && p.lore_file) {
         const btn = S.el('<button type="button" class="btn place-link">Link place records</button>');
         btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          const camp = S.state.campaign;
           btn.disabled = true;
           try {
-            const res = await S.api(S.campUrl('/places/' +
-              encodeURIComponent(p.id) + '/link'), { method: 'POST', body: {} });
+            const res = await S.api('/api/campaign/' + encodeURIComponent(camp) +
+              '/places/' + encodeURIComponent(p.id) + '/link',
+              { method: 'POST', body: {} });
             S.toast('Linked as ' + (res.linked || p.id) +
               (res.minted ? ' (new durable id minted)' : '') + '.', 'ok');
-            S.showTab('places');
+            S.rerenderIfCurrent('places', camp);
           } catch (err) {
-            side.textContent = '';
-            side.appendChild(S.errorPanel(err));
+            if (S.state.campaign === camp) {
+              side.textContent = '';
+              side.appendChild(S.errorPanel(err));
+            }
             btn.disabled = false;
           }
         });
@@ -103,14 +108,19 @@
           '</code></div>');
         const btn = S.el('<button type="button" class="btn suggest-link">Link</button>');
         btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
+          const camp = S.state.campaign;
           btn.disabled = true;
           try {
-            await S.api(S.campUrl('/places/' + encodeURIComponent(s.id) +
-              '/link'), { method: 'POST', body: {} });
+            await S.api('/api/campaign/' + encodeURIComponent(camp) +
+              '/places/' + encodeURIComponent(s.id) + '/link',
+              { method: 'POST', body: {} });
             S.toast('Linked ' + s.name + '.', 'ok');
-            S.showTab('places');
+            S.rerenderIfCurrent('places', camp);
           } catch (err) {
-            row.appendChild(S.errorPanel(err));
+            if (S.state.campaign === camp) {
+              row.appendChild(S.errorPanel(err));
+            }
             btn.disabled = false;
           }
         });
@@ -216,16 +226,20 @@
         select.appendChild(opt);
       }
       select.addEventListener('change', async () => {
+        const camp = S.state.campaign;
         try {
-          await S.api(S.campUrl('/places/' + encodeURIComponent(p.id)), {
+          await S.api('/api/campaign/' + encodeURIComponent(camp) +
+            '/places/' + encodeURIComponent(p.id), {
             method: 'PATCH',
             // '' means "clear" on the server (null reads as "field
             // omitted" and patches nothing)
             body: { preferred_map: select.value || '' }
           });
           S.toast('Preferred map saved.', 'ok');
-          S.openPlace(p.id);
-        } catch (err) { S.toast(err.error || 'Save failed.', 'error'); }
+          if (S.state.campaign === camp && S.state.activeTab === 'places') {
+            S.openPlace(p.id);
+          }
+        } catch (err) { S.toast((err && err.error) || 'Save failed.', 'error'); }
       });
       mapsSec.appendChild(sel);
     }

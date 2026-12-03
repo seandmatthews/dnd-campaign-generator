@@ -140,7 +140,7 @@
         if (o.errBox) o.errBox.innerHTML = '';
         if (o.log) o.log.push('— cancelled before it started —');
         toast('Job cancelled — it was still queued, nothing ran.', 'info');
-        return null;
+        throw err;
       }
       if (o.errBox) {
         o.errBox.innerHTML = '';
@@ -390,23 +390,40 @@
   }
 
   let queueStripInFlight = false;
+  let queuePollSeq = 0;
   function pollQueueStrip() {
     const camp = Studio.state.campaign;
     if (!camp) { renderQueueStrip(null); return; }
     // Sequencing, like pollJob: an older slow response must never land
     // after a newer one rendered (a finished job would briefly resurrect
-    // on the strip). One request in the air at a time; snapshots render
-    // in the order they were requested (ticket 30 / P3-35). Exposed for
-    // studio/tests/js/test_core_banners.cjs.
+    // on the strip) or after switching campaigns. One request in the air
+    // per campaign selection; snapshots render in the order requested
+    // (ticket 30 / P3-35, ticket 85). Exposed for test_core_banners.cjs.
     if (queueStripInFlight) return;
+    const seq = queuePollSeq;
     queueStripInFlight = true;
     api('/api/campaign/' + encodeURIComponent(camp) + '/jobs')
-      .then(renderQueueStrip)
-      .catch(() => { renderQueueStrip(null); })
-      .finally(() => { queueStripInFlight = false; });
+      .then((snap) => {
+        if (Studio.state.campaign !== camp || seq !== queuePollSeq) return;
+        renderQueueStrip(snap);
+      })
+      .catch(() => {
+        if (Studio.state.campaign !== camp || seq !== queuePollSeq) return;
+        renderQueueStrip(null);
+      })
+      .finally(() => {
+        if (seq === queuePollSeq) queueStripInFlight = false;
+      });
+  }
+
+  function resetQueueStrip() {
+    queuePollSeq += 1;
+    queueStripInFlight = false;
+    renderQueueStrip(null);
   }
 
   Studio.pollQueueStrip = pollQueueStrip;
+  Studio.resetQueueStrip = resetQueueStrip;
 
   /* ---------- history snapshot + conflict recovery ---------- */
 
@@ -420,16 +437,22 @@
   // state on release-bundle installs — so there is no undo trail to
   // recover and no retry that could ever succeed. It renders as a one-time
   // notice per campaign, never a failure banner, never a dead Retry.
-  Studio.snapshotBanner = async function () {
+  Studio.snapshotBanner = async function (forCamp) {
+    const camp = forCamp || Studio.state.campaign;
+    if (!camp) return null;
     let txs = [];
     try {
-      const summary = await api(campUrl(''));
+      const summary = await api('/api/campaign/' + encodeURIComponent(camp));
       txs = (summary && summary.publication &&
              Array.isArray(summary.publication.transactions))
         ? summary.publication.transactions : [];
     } catch (_) {
       return null; // advisory: a missing summary never blocks the tab
     }
+    // If the user switched campaigns while the summary was in flight, bail
+    // BEFORE stamping gitlessNotice()'s one-time localStorage key into a
+    // detached DOM node (ticket 85).
+    if (Studio.state.campaign !== camp) return null;
     const conflicts = txs.filter((t) => t && t.status === 'conflict');
     const failed = txs.some((t) => t && t.snapshot &&
       t.snapshot.state === 'failed');
@@ -442,7 +465,7 @@
     conflicts.forEach((t) => parts.push(conflictBanner(t)));
     if (failed) parts.push(snapshotRetryBanner());
     if (gitless) {
-      const notice = gitlessNotice();
+      const notice = gitlessNotice(camp);
       if (notice) parts.push(notice);
     }
     if (!parts.length) return null;
@@ -471,9 +494,9 @@
   // not a persistent banner), naming the real situation: changes publish
   // fine, but nothing on this machine can roll them back, so backups are
   // the safety net. No Retry button — it could only ever fail again.
-  function gitlessNotice() {
-    const key = 'campaign-studio.gitless-notice.' +
-      (Studio.state.campaign || '');
+  function gitlessNotice(forCamp) {
+    const camp = forCamp || Studio.state.campaign || '';
+    const key = 'campaign-studio.gitless-notice.' + camp;
     try {
       if (localStorage.getItem(key)) return null; // already noticed
       localStorage.setItem(key, '1');
@@ -716,8 +739,9 @@
 
   /* ---------- URL helpers ---------- */
 
-  function campUrl(suffix) {
-    return '/api/campaign/' + encodeURIComponent(Studio.state.campaign || '') + (suffix || '');
+  function campUrl(suffix, camp) {
+    const c = (camp !== undefined ? camp : Studio.state.campaign) || '';
+    return '/api/campaign/' + encodeURIComponent(c) + (suffix || '');
   }
 
   function fileUrl(rel) {
@@ -987,7 +1011,10 @@
 
   /* ---------- tab system ---------- */
 
+  let renderSeq = 0;
+
   function showTab(name) {
+    const seq = ++renderSeq;
     Studio.state.activeTab = name;
     try { localStorage.setItem('campaign-studio.tab', name); } catch (_) {} // survives reloads
     document.querySelectorAll('.tab').forEach((btn) => {
@@ -1005,6 +1032,7 @@
       return;
     }
     Promise.resolve(render(section)).catch((err) => {
+      if (seq !== renderSeq) return; // stale render from an earlier tab/campaign
       section.innerHTML = '';
       section.appendChild(errorPanel(err));
     });
@@ -1088,11 +1116,14 @@
       const act = ev.target && ev.target.getAttribute ? ev.target.getAttribute('data-act') : null;
       if (act === 'cancel' || ev.target === overlay) done();
     });
+    const createBtn = overlay.querySelector('[data-act="create"]');
     overlay.querySelector('form').addEventListener('submit', (ev) => {
       ev.preventDefault();
+      if (createBtn && createBtn.disabled) return;
       const name = overlay.querySelector('#new-camp-name').value.trim();
       const title = overlay.querySelector('#new-camp-title').value.trim();
       if (!name) { toast('Give the campaign a name first.', 'info'); return; }
+      if (createBtn) createBtn.disabled = true;
       api('/api/campaigns', { method: 'POST', body: { name: name, title: title } })
         .then((created) => {
           done();
@@ -1101,6 +1132,7 @@
           if (onCreated) onCreated(created);
         })
         .catch((err) => {
+          if (createBtn) createBtn.disabled = false;
           // the toast alone was missable: keep the dialog open with the
           // reason inline so a refused name is never a silent no-op
           const box = overlay.querySelector('.modal-error');
@@ -1123,6 +1155,8 @@
       Studio.state.campaign = select.value || null;
       try { localStorage.setItem('campaign-studio.campaign', select.value); } catch (_) {}
       closeSearch(); // results belong to the campaign that was searched
+      resetQueueStrip(); // never show the previous campaign's queue
+      pollQueueStrip();
       showTab(Studio.state.activeTab); // campaign switch re-renders the active tab
     });
 
@@ -1209,12 +1243,15 @@
     return '<ul class="findings-list' + (cls ? ' ' + esc(cls) : '') + '">' +
       items.map((f) => '<li>' + esc(String(f)) + '</li>').join('') + '</ul>';
   };
-  // refresh a tab's content only if the user is still looking at it: a job
-  // finishing server-side must not yank the DM across tabs (or wipe a form
-  // they are typing in) — the caller's .then just skips the re-render
-  Studio.rerenderIfCurrent = function(name) {
+  // refresh a tab's content only if the user is still looking at it (and
+  // still on the same campaign, when camp is passed): a job finishing
+  // server-side must not yank the DM across tabs or wipe a different
+  // campaign's live form (ticket 85).
+  Studio.rerenderIfCurrent = function (name, camp) {
+    if (camp != null && Studio.state.campaign !== camp) return;
     if (Studio.state.activeTab === name) showTab(name);
   };
+  Studio.renderSeq = function () { return renderSeq; };
 
   Studio.pollJob = pollJob;
   Studio.md = md;

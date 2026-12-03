@@ -174,6 +174,10 @@ async function main() {
     panel.querySelector('.design-premise').value = 'a tension';
     panel.querySelector('.design-places').value = 'Provis, Dunmore';
     panel.querySelector('.design-run').click();
+    await flush(3);
+    const modalOk = document.querySelector('.modal-overlay [data-act="confirm"]');
+    assert.ok(modalOk, 'Design the sandbox confirms via confirmRun before posting');
+    modalOk.closest('.modal-overlay').fire('click', { target: modalOk });
     await flush(10);
     assert.strictEqual(panel.querySelector('.sand-premise').value,
       DESIGN.premise, 'the finished job\'s result filled the live panel');

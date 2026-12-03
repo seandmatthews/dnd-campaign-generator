@@ -7,7 +7,9 @@
 
   // Last failed backstory for this campaign: the transient error box dies on
   // tab switch, so re-render shows this. Cleared on success.
-  let backstoryFailure = null; // { campaign, error }
+  // Remembered last failure per campaign so tab switches don't hide an error
+  // or leak one campaign's failure into another.
+  const backstoryFailures = new Map(); // campaign -> error
 
   /* ----- source badges: authored=ink, session=blue, sim:week-N=red ----- */
 
@@ -375,34 +377,39 @@
     wireSectionError(errSlot, 'lore-entries', 'backstory generation');
 
     // show a remembered failure from before a tab switch (see above)
-    if (backstoryFailure && backstoryFailure.campaign === S.state.campaign) {
-      errBox.appendChild(S.errorPanel(backstoryFailure.error));
+    const prevErr = backstoryFailures.get(S.state.campaign);
+    if (prevErr) {
+      errBox.appendChild(S.errorPanel(prevErr));
     }
 
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       if (btn.disabled) return;
+      const camp = S.state.campaign;
       const auto = autoChk && autoChk.checked;
+      btn.disabled = true;
       const ok = await S.confirmRun(
         'Generate pending backstory entries with the LLM? This spends API ' +
         'credits and runs a few minutes; the entries land in Review — ' +
         'nothing is applied directly.' +
         (auto ? ' AUTO-ACCEPT is on: the entries are approved into the timeline as soon as they stage.' : '')
       );
-      if (!ok) return;
+      if (!ok) { btn.disabled = false; return; }
       resultBox.classList.add('hidden');
       const log = S.makeLogBox(logBox);
       S.runJob({
-        path: S.campUrl('/lore/entries'),
+        path: '/api/campaign/' + encodeURIComponent(camp) + '/lore/entries',
         body: Object.assign(
           input.value.trim() ? { focus: input.value.trim() } : {},
           { auto_accept: !!auto }),
         btn: btn, errBox: errBox, log: log,
         failLabel: 'Generation failed'
       }).then((result) => {
-        backstoryFailure = null;
+        if (!result) return;
+        backstoryFailures.delete(camp);
+        if (S.state.campaign !== camp) return;
         errSlot.innerHTML = '';   // this finished run IS the newest — the note clears now
-        const r = result || {};
+        const r = result;
         const count = (r.entries != null) ? r.entries : '?';
         const findings = Array.isArray(r.findings) ? r.findings.length : 0;
         resultBox.innerHTML = '';
@@ -436,10 +443,12 @@
         resultBox.appendChild(go);
         resultBox.classList.remove('hidden');
       }).catch((err) => {
-        backstoryFailure = { campaign: S.state.campaign, error: err };
+        if (err && err.cancelled) return;
+        backstoryFailures.set(camp, err);
+        if (S.state.campaign !== camp) return;
         // this failed run IS the newest of its kind — persist the note now,
         // so it survives tab switches and reloads (the snapshot has it too)
-        S.renderSectionError(errSlot, { status: 'error', error: err.error ||
+        S.renderSectionError(errSlot, { status: 'error', error: (err && err.error) ||
           String(err) }, 'backstory generation');
       });
     });
@@ -493,19 +502,21 @@
       ev.preventDefault();
       const culture = cultureIn.value.trim();
       if (!culture || btn.disabled) return;
+      const camp = S.state.campaign;
       const count = Math.max(1, Math.min(50, Number(countIn.value) || 8));
+      btn.disabled = true;
       const ok = await S.confirmRun(
         'Suggest names with the LLM? This spends a few API credits.'
       );
-      if (!ok) return;
-      btn.disabled = true;
+      if (!ok) { btn.disabled = false; return; }
       errBox.innerHTML = '';
       (async () => {
-        return S.api(S.campUrl('/lore/name'), {
+        return S.api('/api/campaign/' + encodeURIComponent(camp) + '/lore/name', {
           method: 'POST',
           body: { culture: culture, count: count }
         });
       })().then((resp) => {
+        if (S.state.campaign !== camp) return;
         const names = (resp && Array.isArray(resp.names)) ? resp.names : [];
         out.innerHTML = '';
         if (!names.length) {
@@ -517,6 +528,7 @@
         }
         out.classList.remove('hidden');
       }).catch((err) => {
+        if (S.state.campaign !== camp) return;
         errBox.innerHTML = '';
         errBox.appendChild(S.errorPanel(err));
         // the fed-or-refused 422 is actionable: offer to stage the seed list
@@ -622,30 +634,34 @@
 
     btn.addEventListener('click', async () => {
       if (btn.disabled) return;
+      const camp = S.state.campaign;
       // the pre-spend throttle: the server accepts {"limit": n} and stops
       // there — without it one click on a 30-dangling-link vault burns the
       // full LLM call ceiling in one go
       const n = Math.max(1, parseInt(limitInput.value, 10) || 1);
       const capped = Math.min(targets.length, n);
       const auto = autoChk && autoChk.checked;
+      btn.disabled = true;
       const ok = await S.confirmRun(
         'Generate draft pages for up to ' + capped + ' dangling link' +
         (capped === 1 ? '' : 's') + ' with the LLM? This spends API ' +
         'credits; the drafts land in Review — nothing is applied directly.' +
         (auto ? ' AUTO-ACCEPT is on: the drafts are approved as pages as soon as they stage.' : '')
       );
-      if (!ok) return;
+      if (!ok) { btn.disabled = false; return; }
       resultBox.classList.add('hidden');
       const log = S.makeLogBox(logBox);
       S.runJob({
-        path: S.campUrl('/lore/pages/missing'),
+        path: '/api/campaign/' + encodeURIComponent(camp) + '/lore/pages/missing',
         body: { targets: targets.map((t) => t.target), limit: n,
                 auto_accept: !!auto },
         btn: btn, errBox: errBox, log: log,
         failLabel: 'Generation failed'
       }).then((result) => {
+        if (!result) return;
+        if (S.state.campaign !== camp) return;
         card.querySelector('.section-error-slot').innerHTML = ''; // newest run finished clean
-        const r = result || {};
+        const r = result;
         const count = (r.pages != null) ? r.pages : '?';
         const findings = Array.isArray(r.findings) ? r.findings.length : 0;
         resultBox.innerHTML = '';
@@ -681,8 +697,10 @@
         resultBox.appendChild(go);
         resultBox.classList.remove('hidden');
       }).catch((err) => {
+        if (err && err.cancelled) return;
+        if (S.state.campaign !== camp) return;
         S.renderSectionError(card.querySelector('.section-error-slot'),
-          { status: 'error', error: err.error || String(err) },
+          { status: 'error', error: (err && err.error) || String(err) },
           'missing-pages generation');
       });
     });

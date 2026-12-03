@@ -450,8 +450,9 @@
     // (ticket 42): a queued/running job shows as a status line, a
     // finished one's record restores the prefill below. Advisory: the
     // snapshot failing never blocks the form.
+    const panelCamp = S.state.campaign;
     S.api(S.campUrl('/jobs')).then((snap) => {
-      if (!panel.isConnected) return;
+      if (!panel.isConnected || S.state.campaign !== panelCamp) return;
       const st = S.designJobState(snap);
       if (st.running || st.queued) {
         const where = st.running ? 'running' : 'queued';
@@ -524,7 +525,7 @@
     }
 
     async function runDesign() {
-      if (designBtn.disabled) {
+      if (designBtn.disabled || regenBtn.disabled) {
         // the guard used to be a silent return — a re-click during a long
         // pass read exactly like a dead button
         S.toast('A design pass is already running — the form is waiting ' +
@@ -534,6 +535,19 @@
       const premise = panel.querySelector('.design-premise').value.trim();
       if (!premise) {
         S.toast('Describe the tension first — one paragraph is enough.', 'error');
+        return;
+      }
+      const camp = S.state.campaign;
+      designBtn.disabled = true;
+      regenBtn.disabled = true;
+      const ok = await S.confirmRun(
+        'Design the faction sandbox? One metered LLM pass drafts the premise, ' +
+        'factions, and opening tension — a slow provider can take 10+ minutes. ' +
+        'Nothing becomes canon until you click Create simulation.'
+      );
+      if (!ok) {
+        designBtn.disabled = false;
+        regenBtn.disabled = false;
         return;
       }
       designErr.innerHTML = '';
@@ -554,20 +568,23 @@
         .map((s) => s.trim()).filter(Boolean);
       try {
         const r = await S.runJob({
-          path: S.campUrl('/simulation/design'),
+          path: '/api/campaign/' + encodeURIComponent(camp) + '/simulation/design',
           body: { premise: premise, places: places },
           btn: designBtn, errBox: designErr, log: designLog,
           timeoutMs: S.DESIGN_TIMEOUT_MS,
           doneMsg: 'Design drafted below — edit anything, then Create simulation.',
           failLabel: 'Design failed'
         });
-        applyDesign(r, r && r.places);
-        ((r && r.notes) || []).forEach((n) => S.toast(n, 'info'));
+        if (!r || S.state.campaign !== camp) return;
+        applyDesign(r, r.places);
+        ((r.notes) || []).forEach((n) => S.toast(n, 'info'));
       } catch (_) {
         // runJob already rendered the error into designErr and toasted the
-        // failLabel; the job (and its spend) is the server's record now
+        // failLabel (or info toast on cancel); the job is the server's record
       } finally {
         clearInterval(tickTimer);
+        designBtn.disabled = false;
+        regenBtn.disabled = false;
       }
     }
     designBtn.addEventListener('click', runDesign);
@@ -628,14 +645,16 @@
       }
       body.city = { name: city };
       if (pop > 0) body.city.population = pop;
+      const camp = S.state.campaign;
       createBtn.disabled = true;
       errBox.innerHTML = '';
       try {
-        await S.api(S.campUrl('/simulation/state'), { method: 'POST', body: body });
+        await S.api('/api/campaign/' + encodeURIComponent(camp) + '/simulation/state',
+          { method: 'POST', body: body });
         // the design served its purpose: it is canon now (its job record
         // ages out of the auto-restore window on its own)
         S.toast('Simulation created — factions are live below. Propose week 1 when ready.', 'ok');
-        S.rerenderIfCurrent('sim'); // re-render: the real sim view with the run button
+        S.rerenderIfCurrent('sim', camp); // re-render: the real sim view with the run button
       } catch (err) {
         errBox.innerHTML = '';
         errBox.appendChild(S.errorPanel(err));
@@ -958,10 +977,12 @@
           'This becomes canon — no credits are spent'
         );
         if (!ok) { acceptBtn.disabled = false; discardBtn.disabled = false; return; }
+        const camp = S.state.campaign;
         errBox.innerHTML = '';
         try {
-          const r = await S.api(S.campUrl('/simulation/proposal/' +
-            encodeURIComponent(p.proposal_id) + '/accept'), { method: 'POST' });
+          const r = await S.api('/api/campaign/' + encodeURIComponent(camp) +
+            '/simulation/proposal/' + encodeURIComponent(p.proposal_id) + '/accept',
+            { method: 'POST' });
           S.toast(S.proposalAcceptMsg(p, r), 'ok');
           if (r.snapshot && (r.snapshot.state === 'failed' ||
               r.snapshot.state === 'unavailable')) {
@@ -972,7 +993,7 @@
             S.toast('Published, but the session draft could not be updated — ' +
               'accepting again (it is idempotent) repairs it.', 'error');
           }
-          S.rerenderIfCurrent('sim');
+          S.rerenderIfCurrent('sim', camp);
         } catch (err) {
           errBox.innerHTML = '';
           errBox.appendChild(S.errorPanel(err));
@@ -982,6 +1003,7 @@
 
       discardBtn.addEventListener('click', async () => {
         if (discardBtn.disabled) return;
+        const camp = S.state.campaign;
         acceptBtn.disabled = true; discardBtn.disabled = true;
         const ok = await S.confirmRun(
           'Discard this proposal? Nothing was ever written to the ' +
@@ -991,14 +1013,15 @@
         if (!ok) { acceptBtn.disabled = false; discardBtn.disabled = false; return; }
         errBox.innerHTML = '';
         try {
-          const r = await S.api(S.campUrl('/simulation/proposal/' +
-            encodeURIComponent(p.proposal_id) + '/discard'), { method: 'POST' });
+          const r = await S.api('/api/campaign/' + encodeURIComponent(camp) +
+            '/simulation/proposal/' + encodeURIComponent(p.proposal_id) + '/discard',
+            { method: 'POST' });
           S.toast('Proposal discarded — the campaign never changed.', 'ok');
           if (r && r.draft_update === 'failed') {
             S.toast('Discarded, but the session draft could not be reopened — ' +
               'the excluded cards may need re-preparing by hand.', 'error');
           }
-          S.rerenderIfCurrent('sim');
+          S.rerenderIfCurrent('sim', camp);
         } catch (err) {
           errBox.innerHTML = '';
           errBox.appendChild(S.errorPanel(err));
@@ -1055,6 +1078,7 @@
       const errBox = panel.querySelector('.forecast-error');
       discardBtn.addEventListener('click', async () => {
         if (discardBtn.disabled) return;
+        const camp = S.state.campaign;
         discardBtn.disabled = true;
         const ok = await S.confirmRun(
           'Discard this forecast? It was never canon — the campaign has ' +
@@ -1063,10 +1087,11 @@
         if (!ok) { discardBtn.disabled = false; return; }
         errBox.innerHTML = '';
         try {
-          await S.api(S.campUrl('/simulation/forecast/' +
-            encodeURIComponent(f.forecast_id) + '/discard'), { method: 'POST' });
+          await S.api('/api/campaign/' + encodeURIComponent(camp) +
+            '/simulation/forecast/' + encodeURIComponent(f.forecast_id) + '/discard',
+            { method: 'POST' });
           S.toast('Forecast discarded — the campaign never changed.', 'ok');
-          S.rerenderIfCurrent('sim');
+          S.rerenderIfCurrent('sim', camp);
         } catch (err) {
           errBox.innerHTML = '';
           errBox.appendChild(S.errorPanel(err));
@@ -1114,6 +1139,7 @@
       'goal-review', 'goal review');
     btn.addEventListener('click', async () => {
       if (btn.disabled) return;
+      const camp = S.state.campaign;
       const auto = autoChk && autoChk.checked;
       btn.disabled = true;
       const ok = await S.confirmRun(
@@ -1124,7 +1150,7 @@
       );
       if (!ok) { btn.disabled = false; return; }
       S.runJob({
-        path: S.campUrl('/simulation/goal-review'),
+        path: '/api/campaign/' + encodeURIComponent(camp) + '/simulation/goal-review',
         body: { auto_accept: !!auto },
         btn: btn, errBox: errBox, log: S.makeLogBox(logBox),
         // 50 min: the server's own watchdog for this job sits at 2800 s
@@ -1132,15 +1158,16 @@
         timeoutMs: 50 * 60 * 1000,
         failLabel: 'Goal review failed'
       }).then((result) => {
-        const r = result || {};
+        if (!result) return;
+        const r = result;
         if (r.auto_accept === 'approved') {
           S.toast(r.proposed + ' goal update' + (r.proposed === 1 ? '' : 's') +
             ' AUTO-ACCEPTED — the ledger moves on.', 'ok');
-          S.rerenderIfCurrent('sim');
+          S.rerenderIfCurrent('sim', camp);
         } else if (r.staged) {
           S.toast(r.proposed + ' goal update' + (r.proposed === 1 ? '' : 's') +
             ' proposed — review it above, then accept or discard.', 'ok');
-          S.rerenderIfCurrent('sim'); // re-render: the proposal panel leads the tab
+          S.rerenderIfCurrent('sim', camp); // re-render: the proposal panel leads the tab
         } else {
           const jobFindings = Array.isArray(r.findings) ? r.findings : [];
           // two nodes — one S.el() call would drop the second (see el() in core.js)
@@ -1190,6 +1217,7 @@
       'forecast', 'forecast run');
     btn.addEventListener('click', async () => {
       if (btn.disabled) return;
+      const camp = S.state.campaign;
       const n = parseInt(weeksSel.value, 10) || 2;
       btn.disabled = true;
       const ok = await S.confirmRun(
@@ -1202,7 +1230,7 @@
       );
       if (!ok) { btn.disabled = false; return; }
       S.runJob({
-        path: S.campUrl('/simulation/forecast'),
+        path: S.campUrl('/simulation/forecast', camp),
         body: { confirm: true, weeks: n },
         btn: btn, errBox: errBox, log: S.makeLogBox(logBox),
         // the give-up scales with the run (ticket 55 kept the shape,
@@ -1212,9 +1240,10 @@
         // and would have gone stale the day it was re-derived
         timeoutMs: S.weekPollTimeoutMs(contract, n),
         failLabel: 'Forecast failed'
-      }).then(() => {
+      }).then((result) => {
+        if (!result) return;
         S.toast('Forecast staged — read it above, then discard it.', 'ok');
-        S.rerenderIfCurrent('sim'); // re-render: the forecast panel leads with the weeks
+        S.rerenderIfCurrent('sim', camp); // re-render: the forecast panel leads with the weeks
       }).catch(() => {});
     });
     root.appendChild(card);
@@ -1475,12 +1504,14 @@
       }
       const body = { source: source, events: events, effects: effects };
       if (weekRaw !== '') body.week = Number(weekRaw);
+      const camp = S.state.campaign;
       btn.disabled = true;
       errBox.innerHTML = '';
       try {
-        await S.api(S.campUrl('/simulation/session'), { method: 'POST', body: body });
+        await S.api('/api/campaign/' + encodeURIComponent(camp) + '/simulation/session',
+          { method: 'POST', body: body });
         S.toast('Session staged — review the proposal above, then accept.', 'ok');
-        S.rerenderIfCurrent('sim');
+        S.rerenderIfCurrent('sim', camp);
       } catch (err) {
         errBox.innerHTML = '';
         errBox.appendChild(S.errorPanel(err));
@@ -1577,21 +1608,27 @@
     return panel ? panel.querySelector('.projects-error') : null;
   }
 
-  async function prepareProjectOp(project, errBox, op) {
+  async function prepareProjectOp(project, errBox, op, btn) {
+    if (btn && btn.disabled) return;
+    const camp = S.state.campaign;
+    if (btn) btn.disabled = true;
     const ok = await S.confirmRun(
       'Stage this project operation (' + op.op + ')? Nothing changes until ' +
       'you accept the proposal above.',
       'Staging is free — accept later'
     );
-    if (!ok) return;
+    if (!ok) {
+      if (btn) btn.disabled = false;
+      return;
+    }
     if (errBox) errBox.innerHTML = '';
     try {
-      await S.api(S.campUrl('/simulation/projects/prepare'), {
+      await S.api('/api/campaign/' + encodeURIComponent(camp) + '/simulation/projects/prepare', {
         method: 'POST',
         body: { operations: [op] }
       });
       S.toast('Project changes staged — review the proposal above, then accept.', 'ok');
-      S.rerenderIfCurrent('sim');
+      S.rerenderIfCurrent('sim', camp);
     } catch (err) {
       if (errBox) {
         errBox.innerHTML = '';
@@ -1599,6 +1636,8 @@
       } else {
         S.toast((err && err.error) ? err.error : 'The project operation failed.', 'error');
       }
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -1618,19 +1657,20 @@
     const errBox = projectErrBox(card);
     if (btn.classList.contains('p-pause')) {
       prepareProjectOp(project, errBox, { op: 'pause', project_id: project.id,
-        reason: 'Paused from the Projects panel.' });
+        reason: 'Paused from the Projects panel.' }, btn);
     } else if (btn.classList.contains('p-resume')) {
       prepareProjectOp(project, errBox, { op: 'resume', project_id: project.id,
-        reason: 'Resumed from the Projects panel.' });
+        reason: 'Resumed from the Projects panel.' }, btn);
     } else if (btn.classList.contains('p-abandon')) {
       prepareProjectOp(project, errBox, { op: 'abandon', project_id: project.id,
-        reason: 'Abandoned from the Projects panel.' });
+        reason: 'Abandoned from the Projects panel.' }, btn);
     } else if (btn.classList.contains('p-edit')) {
       const panel = card.closest('.projects-panel');
       const formHost = panel ? panel.querySelector('.project-form-host') : null;
+      const camp = S.state.campaign;
       if (formHost) {
         projectFormPanel(formHost, simFactionsCache, errBox, project,
-          () => S.rerenderIfCurrent('sim'));
+          () => S.rerenderIfCurrent('sim', camp));
       }
     }
   });
@@ -1808,15 +1848,16 @@
                        target: target, place_ids: places,
                        visibility: visibility, known_to: known,
                        requirements: requirements, completion: completion } };
+      const camp = S.state.campaign;
       btn.disabled = true;
       const box = panel.querySelector('.pf-error');
       box.innerHTML = '';
       try {
-        await S.api(S.campUrl('/simulation/projects/prepare'), {
+        await S.api('/api/campaign/' + encodeURIComponent(camp) + '/simulation/projects/prepare', {
           method: 'POST', body: { operations: [op] }
         });
         S.toast('Project changes staged — review the proposal above, then accept.', 'ok');
-        if (onStaged) onStaged(); else S.rerenderIfCurrent('sim');
+        if (onStaged) onStaged(); else S.rerenderIfCurrent('sim', camp);
       } catch (err) {
         box.innerHTML = '';
         box.appendChild(S.errorPanel(err));
@@ -1848,7 +1889,9 @@
     const errBox = panel.querySelector('.projects-error');
     panel.querySelector('.project-new').addEventListener('click', () =>
       projectFormPanel(formHost, factions, errBox, null));
-    S.api(S.campUrl('/simulation/projects')).then((rep) => {
+    const camp = S.state.campaign;
+    S.api('/api/campaign/' + encodeURIComponent(camp) + '/simulation/projects').then((rep) => {
+      if (S.state.campaign !== camp) return;
       const projects = (rep && Array.isArray(rep.projects)) ? rep.projects : [];
       if (!projects.length) {
         host.appendChild(S.emptyState(
@@ -1874,6 +1917,7 @@
         errBox.appendChild(S.el(S.stringList(rep.findings)));
       }
     }).catch((err) => {
+      if (S.state.campaign !== camp) return;
       host.innerHTML = '';
       host.appendChild(S.errorPanel(err));
     });
@@ -1882,10 +1926,13 @@
 
   S.tabs.sim = async function (container) {
     container.innerHTML = '';
+    projectIndex.clear();
+    simFactionsCache = [];
     if (!S.state.campaign) {
       container.appendChild(S.noCampaign());
       return;
     }
+    const camp = S.state.campaign;
 
     const root = S.el('<div class="tab-root"></div>');
     container.appendChild(root);
@@ -1893,8 +1940,9 @@
 
     let sim;
     try {
-      sim = await S.api(S.campUrl('/simulation'));
+      sim = await S.api('/api/campaign/' + encodeURIComponent(camp) + '/simulation');
     } catch (err) {
+      if (S.state.campaign !== camp) return;
       root.innerHTML = '';
       if (err && err.status === 404) {
         // A campaign without simulation/state.yaml is normal (a fresh world
@@ -1914,20 +1962,28 @@
       root.appendChild(S.errorPanel(err, 'The simulation state could not be loaded.'));
       return;
     }
+    if (S.state.campaign !== camp) return;
     root.innerHTML = '';
 
     // recovery surfaces where the accept happened: a failed history
     // snapshot means published-but-untracked (POST .../snapshot), a
     // conflict-parked transaction blocks publication writes until decided
     // (POST .../publication/resolve)
-    const snapBanner = await S.snapshotBanner();
+    const snapBanner = await S.snapshotBanner(camp);
+    if (S.state.campaign !== camp) return;
     if (snapBanner) root.appendChild(snapBanner);
 
     // scheduler holds from the week run that triggered this re-render:
-    // shown once as a banner, then cleared (the design doc wants holds
-    // visible as "held", not silent)
-    const lastHeld = Array.isArray(S.state.lastHeld) ? S.state.lastHeld : [];
-    S.state.lastHeld = null;
+    // shown once as a banner for the owning campaign, then cleared
+    const rawHeld = S.state.lastHeld;
+    let lastHeld = [];
+    if (rawHeld && !Array.isArray(rawHeld) && rawHeld.campaign === camp) {
+      lastHeld = Array.isArray(rawHeld.held) ? rawHeld.held : [];
+      S.state.lastHeld = null;
+    } else if (Array.isArray(rawHeld)) {
+      lastHeld = rawHeld;
+      S.state.lastHeld = null;
+    }
     if (lastHeld.length) {
       root.appendChild(S.el(
         '<section class="panel held-banner">' +
@@ -2036,13 +2092,18 @@
         '<option value="' + S.esc(String(c.week)) + '">' + S.esc(label) + '</option>'
       ));
     });
+    let chronReq = 0;
     async function loadChronicle(wk) {
+      const req = ++chronReq;
       chronArticle.innerHTML = '';
       chronArticle.appendChild(S.loading('Loading chronicle…'));
       try {
-        const ch = await S.api(S.campUrl('/simulation/chronicle/' + encodeURIComponent(wk)));
+        const ch = await S.api('/api/campaign/' + encodeURIComponent(camp) +
+          '/simulation/chronicle/' + encodeURIComponent(wk));
+        if (req !== chronReq || S.state.campaign !== camp) return;
         chronArticle.innerHTML = S.md((ch && ch.markdown) || '');
       } catch (err) {
+        if (req !== chronReq || S.state.campaign !== camp) return;
         chronArticle.innerHTML = '';
         chronArticle.appendChild(S.errorPanel(err));
       }
@@ -2090,9 +2151,12 @@
       viewsView.classList.remove('hidden');
       viewsView.textContent = 'Loading view…';
       try {
-        const v = await S.api(S.campUrl('/simulation/views/' + encodeURIComponent(id)));
+        const v = await S.api('/api/campaign/' + encodeURIComponent(camp) +
+          '/simulation/views/' + encodeURIComponent(id));
+        if (S.state.campaign !== camp) return;
         viewsView.textContent = JSON.stringify(v, null, 2);
       } catch (err) {
+        if (S.state.campaign !== camp) return;
         viewsView.classList.add('hidden');
         viewsErr.innerHTML = '';
         viewsErr.appendChild(S.errorPanel(err));
@@ -2188,15 +2252,16 @@
     runBtn.addEventListener('click', async () => {
       if (runBtn.disabled) return;
       const auto = autoChk && autoChk.checked;
+      runBtn.disabled = true;
       const ok = await S.confirmRun(
         'This runs a real week against scratch data — it spends API credits ' +
         'and takes ' + S.DURATIONS.weekRun + ' with a full roster. ' +
         'The campaign changes only if you accept the proposal afterwards.' +
         (auto ? ' AUTO-ACCEPT IS ON: the week publishes itself the moment it stages, without reading it first.' : '')
       );
-      if (!ok) return;
+      if (!ok) { runBtn.disabled = false; return; }
       S.runJob({
-        path: S.campUrl('/simulation/week'),
+        path: S.campUrl('/simulation/week', camp),
         body: { confirm: true, auto_accept: !!auto },
         btn: runBtn, errBox: runErr, log: S.makeLogBox(runLog),
         // run-kind-sized (ticket 55): the server's per-tick watchdog plus
@@ -2207,9 +2272,10 @@
         timeoutMs: S.weekPollTimeoutMs(sim.run_contract, 1),
         failLabel: 'Week run failed'
       }).then((result) => {
-        const r = result || {};
+        if (!result) return;
+        const r = result;
         const held = Array.isArray(r.held) ? r.held : [];
-        if (held.length) S.state.lastHeld = held; // banner on the re-render
+        if (held.length) S.state.lastHeld = { campaign: camp, held: held }; // banner on the re-render
         if (r.auto_accept === 'approved') {
           S.toast('Week ' + (r.week != null ? r.week : nextWeek) +
             ' was AUTO-ACCEPTED and published — read the chronicle above' +
@@ -2224,7 +2290,7 @@
             'ok'
           );
         }
-        S.rerenderIfCurrent('sim'); // re-render: the proposal panel leads the tab
+        S.rerenderIfCurrent('sim', camp); // re-render: the proposal panel leads the tab
       }).catch(() => {});
     });
     root.appendChild(runPanel);

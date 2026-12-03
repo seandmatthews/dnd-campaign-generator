@@ -363,35 +363,53 @@
     }
     const newSel = panel.querySelector('.ssn-new-kind');
     if (newSel) {
-      panel.querySelector('.ssn-new-kind-btn').addEventListener('click', async () => {
+      const newKindBtn = panel.querySelector('.ssn-new-kind-btn');
+      newKindBtn.addEventListener('click', async () => {
+        if (newKindBtn.disabled) return;
+        const campName = S.state.campaign;
+        const base = camp();
+        newKindBtn.disabled = true;
         try {
-          await S.api(camp() + 'sessions/' + encodeURIComponent(sid) +
+          await S.api(base + 'sessions/' + encodeURIComponent(sid) +
             '/drafts', { method: 'POST',
             body: { suggestions: [blankSuggestion(newSel.value)] } });
           S.toast('Manual draft started — fill in the card, then prepare.', 'ok');
+          if (S.state.campaign !== campName) return;
           const host = panel.parentElement;
           host.innerHTML = '';
           await sessionDetail(host, sid, sim);
         } catch (err) {
-          errBox.textContent = (err && err.error) || 'Could not create the draft.';
+          if (S.state.campaign === campName) {
+            errBox.textContent = (err && err.error) || 'Could not create the draft.';
+          }
+        } finally {
+          newKindBtn.disabled = false;
         }
       });
     }
 
     // append an immutable notes revision
-    panel.querySelector('.ssn-append-btn').addEventListener('click', async () => {
+    const appendBtn = panel.querySelector('.ssn-append-btn');
+    appendBtn.addEventListener('click', async () => {
+      if (appendBtn.disabled) return;
       const ta = panel.querySelector('.ssn-append-text');
       const text = ta.value.trim();
       if (!text) { S.toast('Write the new notes first.', 'info'); return; }
+      const campName = S.state.campaign;
+      const base = camp();
+      appendBtn.disabled = true;
       try {
-        await S.api(camp() + 'sessions/' + encodeURIComponent(sid) + '/notes', {
+        await S.api(base + 'sessions/' + encodeURIComponent(sid) + '/notes', {
           method: 'POST',
           body: { notes: text, expected_revision: sess.revision }
         });
         S.toast('Notes revision appended — the old one is untouched.', 'ok');
-        S.showTab('sessions');
+        S.rerenderIfCurrent('sessions', campName);
       } catch (err) {
-        errBox.textContent = (err && err.error) || 'Append failed.';
+        if (S.state.campaign === campName) {
+          errBox.textContent = (err && err.error) || 'Append failed.';
+        }
+        appendBtn.disabled = false;
       }
     });
 
@@ -401,6 +419,8 @@
     panel.querySelector('.ssn-extract').addEventListener('click', async () => {
       const btn = panel.querySelector('.ssn-extract');
       if (btn.disabled) return;
+      const campName = S.state.campaign;
+      const base = camp();
       btn.disabled = true;
       const ok = await S.confirmRun(
         'Extraction asks the configured model once to map the notes onto ' +
@@ -408,9 +428,9 @@
         'attempts, retries metered). The result is a DRAFT — nothing is ' +
         'applied without your review.');
       if (!ok) { btn.disabled = false; return; }
-      const failKey = (S.state.campaign || '') + '/' + sid;
+      const failKey = (campName || '') + '/' + sid;
       try {
-        const r = await S.api(camp() + 'sessions/' + encodeURIComponent(sid) +
+        const r = await S.api(base + 'sessions/' + encodeURIComponent(sid) +
           '/extract', { method: 'POST', body: { confirm: true } });
         S.toast('Extracting — the queue strip under the header shows it ' +
           'running.', 'ok');
@@ -419,11 +439,17 @@
         extractFailures.delete(failKey);
         S.toast('Extraction staged ' + (result.suggestions || 0) +
           ' suggestion(s) — review the cards.', 'ok');
-        S.showTab('sessions');
+        S.rerenderIfCurrent('sessions', campName);
       } catch (err) {
+        if (err && err.cancelled) {
+          btn.disabled = false;
+          return;
+        }
         extractFailures.set(failKey, err);
-        if (failBox) { failBox.innerHTML = ''; failBox.appendChild(S.errorPanel(err)); }
-        errBox.textContent = (err && err.error) || 'Extraction failed.';
+        if (S.state.campaign === campName) {
+          if (failBox) { failBox.innerHTML = ''; failBox.appendChild(S.errorPanel(err)); }
+          errBox.textContent = (err && err.error) || 'Extraction failed.';
+        }
         btn.disabled = false; // a failed extract can be retried
       }
     });
@@ -487,7 +513,9 @@
     // collected BEFORE the save as positions, and their ids resolved from
     // the save's response: a card the DM just added has no id until the
     // save mints one, and it MUST stage with everything else (ticket 11)
-    panel.querySelector('.ssn-prepare').addEventListener('click', async () => {
+    const prepBtn = panel.querySelector('.ssn-prepare');
+    prepBtn.addEventListener('click', async () => {
+      if (prepBtn.disabled) return;
       const cards = Array.from(panel.querySelectorAll('.ssn-card')).map(
         (cardEl) => {
           const check = cardEl.querySelector('.ssn-check');
@@ -500,6 +528,9 @@
         errBox.textContent = 'Select at least one suggestion first.';
         return;
       }
+      const campName = S.state.campaign;
+      const base = camp();
+      prepBtn.disabled = true;
       try {
         const saved = await saveDraft();
         const checked = S.prepareSelection(cards, saved.suggestions);
@@ -508,7 +539,7 @@
             'The save returned no ids for the checked cards — nothing staged.';
           return;
         }
-        const r = await S.api(camp() + 'sessions/' + encodeURIComponent(sid) +
+        const r = await S.api(base + 'sessions/' + encodeURIComponent(sid) +
           '/prepare', {
           method: 'POST',
           body: {
@@ -519,7 +550,7 @@
         });
         S.toast('Staged proposal ' + (r.proposal_id || '—') +
           ' — review and accept it on the Simulation tab.', 'ok');
-        S.showTab('sim');
+        if (S.state.campaign === campName) S.showTab('sim');
       } catch (err) {
         // The message is placed AFTER the re-render decision: setting
         // errBox first meant the re-render branch wiped its own error
@@ -538,9 +569,11 @@
           // view, so the failure rides a toast that survives the
           // re-render — and the re-render IS the reload the draft-revision
           // 409 tells the DM to do
-          S.showTab('sessions');
+          S.rerenderIfCurrent('sessions', campName);
           S.toast('Prepare failed: ' + msg, 'error');
         }
+      } finally {
+        prepBtn.disabled = false;
       }
     });
 
@@ -619,16 +652,20 @@
         errBox.textContent = 'A session needs a title and notes — even rough ones.';
         return;
       }
+      const campName = S.state.campaign;
+      const base = camp();
       btn.disabled = true;
       try {
-        const r = await S.api(camp() + 'sessions', {
+        const r = await S.api(base + 'sessions', {
           method: 'POST', body: { title: title, notes: notes }
         });
         S.toast('Session saved' + (r.session_id ? ' (' + r.session_id + ')' : '') +
           ' — open it to review changes.', 'ok');
-        S.showTab('sessions');
+        S.rerenderIfCurrent('sessions', campName);
       } catch (err) {
-        errBox.textContent = (err && err.error) || 'Could not save the session.';
+        if (S.state.campaign === campName) {
+          errBox.textContent = (err && err.error) || 'Could not save the session.';
+        }
         btn.disabled = false; // a failed save can be retried
       }
     });

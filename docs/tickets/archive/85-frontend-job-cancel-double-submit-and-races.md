@@ -1,6 +1,6 @@
 # 85 — Fix frontend job-cancel success bug, double-submits, and cross-campaign races
 
-**Status:** proposed
+**Status:** completed (2026-12-02)
 **Priority:** P1 — cancelling a queued job makes all 7 callers treat cancel as success (wiping typed faction rows); double-clicks stack metered LLM modals; campaign switches overwrite live tabs and suppress backup warnings
 **Area:** `studio/static/js/core.js`, `studio/static/js/sim.js`, `studio/static/js/world.js`, `studio/static/js/maps.js`, `studio/static/js/sessions.js`, `studio/static/js/knowledge.js`, `studio/static/js/places.js`, `studio/static/js/review.js`
 **Found by:** adversarial review 2026-12-02
@@ -36,6 +36,13 @@
 
 ## Acceptance criteria
 
-- [ ] Cancelling a queued `design`, `backstory`, `missingPages`, `goals`, `forecast`, `week`, or `maps` job never calls `applyDesign()`, never shows a green success banner/toast, and preserves typed faction rows — pinned by `studio/tests/js/test_job_cancel_honesty.cjs`
-- [ ] Double-clicking metered LLM buttons never opens stacked `.modal-overlay` dialogs; `Design the sandbox` gates behind `confirmRun()` — pinned by `studio/tests/js/test_double_submit_and_confirm.cjs`
-- [ ] Switching campaigns mid-fetch never lets Campaign A's error, queue strip, `rerenderIfCurrent`, `projectIndex`, or `gitlessNotice` overwrite or suppress Campaign B's state — pinned by `studio/tests/js/test_campaign_switch_races.cjs`
+- [x] Cancelling a queued `design`, `backstory`, `missingPages`, `goals`, `forecast`, `week`, or `maps` job never calls `applyDesign()`, never shows a green success banner/toast, and preserves typed faction rows — pinned by `studio/tests/js/test_job_cancel_honesty.cjs`
+- [x] Double-clicking metered LLM buttons never opens stacked `.modal-overlay` dialogs; `Design the sandbox` gates behind `confirmRun()` — pinned by `studio/tests/js/test_double_submit_and_confirm.cjs`
+- [x] Switching campaigns mid-fetch never lets Campaign A's error, queue strip, `rerenderIfCurrent`, `projectIndex`, or `gitlessNotice` overwrite or suppress Campaign B's state — pinned by `studio/tests/js/test_campaign_switch_races.cjs`
+
+## Implementation notes (2026-12-02)
+
+- `studio/static/js/core.js`: `runJob()` now re-throws `{ cancelled: true }` instead of returning `null`, after logging cancellation and showing the info toast; `campUrl(suffix, camp)` accepts an explicit captured campaign; `pollQueueStrip()` sequences requests per campaign and `resetQueueStrip()` clears `.queue-strip` immediately on campaign switch; `snapshotBanner(forCamp)` captures the campaign, checks `Studio.state.campaign === camp` before stamping `gitlessNotice(camp)`; `showTab()` uses a monotonic `renderSeq` guard on `.catch()`; `rerenderIfCurrent(name, camp)` checks `Studio.state.campaign === camp`; `newCampaignModal()` disables `[data-act="create"]` while in flight.
+- `studio/static/js/sim.js`: `runDesign()` gates behind `confirmRun()` and disables both `designBtn` and `regenBtn`; `Propose week` disables before `confirmRun()`; `prepareProjectOp()` disables its trigger button across confirm + POST; `S.tabs.sim` clears `projectIndex` and `simFactionsCache` on render, passes `camp` to `snapshotBanner(camp)`, scopes `lastHeld` by campaign, guards `projectsPanel` / `loadChronicle` / `loadView` against stale responses, and passes `camp` to `rerenderIfCurrent('sim', camp)`.
+- `studio/static/js/world.js`, `maps.js`, `sessions.js`, `knowledge.js`, `places.js`, `review.js`: disabled metered/mutation buttons before `confirmRun()` / POST; guarded `.then()` and `.catch()` on cancelled jobs (`err.cancelled`) and campaign switches; scoped `backstoryFailures` and `PREP_STORE_KEY` per campaign; added monotonic `loadSeq` to `briefingPanel.load()`; replaced unconditional `showTab()` refreshes with `rerenderIfCurrent(tab, camp)`.
+- Pinned with `studio/tests/js/test_job_cancel_honesty.cjs`, `studio/tests/js/test_double_submit_and_confirm.cjs`, and `studio/tests/js/test_campaign_switch_races.cjs`; all 24 Studio JS unit test suites pass.

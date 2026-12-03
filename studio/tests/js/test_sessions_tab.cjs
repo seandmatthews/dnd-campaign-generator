@@ -55,6 +55,7 @@ function ok(name, fn) {
 
 async function renderTab() {
   global.document = newPage();
+  S.state.activeTab = 'sessions';
   const sec = document.querySelector('.tab-section[data-tab="sessions"]');
   await S.tabs.sessions(sec);
   await flush();

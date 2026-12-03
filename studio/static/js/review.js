@@ -248,6 +248,7 @@
       container.appendChild(S.noCampaign());
       return;
     }
+    const camp = S.state.campaign;
 
     const root = S.el('<div class="tab-root"></div>');
     container.appendChild(root);
@@ -255,19 +256,22 @@
 
     let data;
     try {
-      data = await S.api(S.campUrl('/review'));
+      data = await S.api('/api/campaign/' + encodeURIComponent(camp) + '/review');
     } catch (err) {
+      if (S.state.campaign !== camp) return;
       root.innerHTML = '';
       root.appendChild(S.errorPanel(err, 'The review queue could not be loaded.'));
       return;
     }
+    if (S.state.campaign !== camp) return;
     root.innerHTML = '';
 
     // recovery surfaces instead of curl: a failed history snapshot means
     // published-but-untracked (POST .../snapshot), a conflict-parked
     // transaction means publication writes are 409-blocked until decided
     // (POST .../publication/resolve)
-    const banner = await S.snapshotBanner();
+    const banner = await S.snapshotBanner(camp);
+    if (S.state.campaign !== camp) return;
     if (banner) root.appendChild(banner);
 
     const items = (data && Array.isArray(data.items)) ? data.items : [];
@@ -280,8 +284,9 @@
     // page-draft cards carry the Obsidian pointer — one shared fetch, and
     // advisory only: a failed lookup degrades to the pointer without the link
     const obsidian = items.some((it) => it && it.kind === 'lore-page')
-      ? await S.api(S.campUrl('/lore/path')).catch(() => null)
+      ? await S.api('/api/campaign/' + encodeURIComponent(camp) + '/lore/path').catch(() => null)
       : null;
+    if (S.state.campaign !== camp) return;
 
     // grouping preserves queue order
     const meta = {};

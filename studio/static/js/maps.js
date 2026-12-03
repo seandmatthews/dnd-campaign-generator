@@ -122,15 +122,21 @@
       ev.preventDefault();
       const burg = select.value;
       if (!burg || btn.disabled) return;
+      const camp = S.state.campaign;
       const place = placeIn.value.trim();
       S.runJob({
-        path: S.campUrl('/maps/cities'),
+        path: '/api/campaign/' + encodeURIComponent(camp) + '/maps/cities',
         body: place ? { burg: burg, place: place } : { burg: burg },
         btn: btn, errBox: errBox, log: log,
         doneMsg: (r) => 'City map ready: ' +
           ((r && r.slug) ? r.slug : (nameOf.get(burg) || burg)),
         failLabel: 'City mapping failed'
-      }).then(() => refreshCities()).catch(() => refreshCities());
+      }).then((result) => {
+        if (!result || S.state.campaign !== camp) return;
+        return refreshCities();
+      }).catch(() => {
+        if (S.state.campaign === camp) refreshCities();
+      });
     });
     return wrap;
   }
@@ -206,18 +212,22 @@
       const kind = kindSel.value;
       const nm = nameIn.value.trim();
       if (!nm || btn.disabled) return;
+      const camp = S.state.campaign;
       const place = wrap.querySelector('.site-place').value.trim();
       S.runJob({
-        path: S.campUrl('/maps/sites'),
+        path: '/api/campaign/' + encodeURIComponent(camp) + '/maps/sites',
         body: place ? { kind: kind, name: nm, place: place }
                     : { kind: kind, name: nm },
         btn: btn, errBox: errBox, log: log,
         doneMsg: (r) => 'Scene ready: ' + ((r && r.slug) ? r.slug : nm),
         failLabel: 'Scene generation failed'
       }).then((result) => {
+        if (!result || S.state.campaign !== camp) return;
         showSiteResult(result);
         return refreshCities();
-      }).catch(() => refreshCities());
+      }).catch(() => {
+        if (S.state.campaign === camp) refreshCities();
+      });
     });
     return wrap;
   }
@@ -251,13 +261,15 @@
   // failing never blocks the grids.
   async function refreshCities() {
     if (!grid) return;
+    const camp = S.state.campaign;
     const myGrid = grid, mySites = sitesGrid;
     myGrid.innerHTML = '';
     myGrid.appendChild(S.loading('Loading city maps…'));
     let data;
     try {
-      data = await S.api(S.campUrl('/maps'));
+      data = await S.api('/api/campaign/' + encodeURIComponent(camp) + '/maps');
     } catch (err) {
+      if (S.state.campaign !== camp || myGrid !== grid || mySites !== sitesGrid) return;
       myGrid.innerHTML = '';
       myGrid.appendChild(S.errorPanel(err, 'The maps listing could not be loaded.'));
       if (mySites) {
@@ -269,7 +281,7 @@
     // the fetch outlived this view (campaign switched, tab re-rendered):
     // rendering the old campaign's world into the new grid is a wrong-world
     // map set — drop the stale response instead
-    if (myGrid !== grid || mySites !== sitesGrid) return;
+    if (S.state.campaign !== camp || myGrid !== grid || mySites !== sitesGrid) return;
     myGrid.innerHTML = '';
     const cities = (data && Array.isArray(data.cities)) ? data.cities : [];
     if (!cities.length) {
@@ -282,9 +294,9 @@
     renderSites(data);
     let lastFinished = null;
     try {
-      lastFinished = (await S.api(S.campUrl('/jobs'))).last_finished;
+      lastFinished = (await S.api('/api/campaign/' + encodeURIComponent(camp) + '/jobs')).last_finished;
     } catch (_) { /* advisory — the grids above still render */ }
-    if (myGrid !== grid || mySites !== sitesGrid) return;
+    if (S.state.campaign !== camp || myGrid !== grid || mySites !== sitesGrid) return;
     S.renderSectionError(cityErrSlot,
       lastFinished && lastFinished['map-city'], 'city map');
     S.renderSectionError(siteErrSlot,
@@ -454,6 +466,8 @@
         S.toast('Describe the world you want first', 'error');
         return;
       }
+      const camp = S.state.campaign;
+      suggestBtn.disabled = true;
       // metered like every other LLM pass: it confirms first (the other
       // runners all do; ticket 63). The timeout is a ceiling on the WAIT,
       // not a cancel — api()'s give-up copy says the work itself goes on.
@@ -462,17 +476,18 @@
         'premise to draft the fields below — it spends a little API ' +
         'credit, and you can edit anything it fills before generating.'
       );
-      if (!ok) return;
-      suggestBtn.disabled = true;
+      if (!ok) { suggestBtn.disabled = false; return; }
       try {
-        const resp = await S.api(S.campUrl('/world-options'), {
+        const resp = await S.api('/api/campaign/' + encodeURIComponent(camp) + '/world-options', {
           method: 'POST',
           body: { premise: premise },
           timeoutMs: 120000 // one completion; 2 minutes is already a hung provider
         });
+        if (S.state.campaign !== camp) return;
         fillSteerOptions(wrap, resp && resp.options);
         S.toast('Options suggested — review them, then generate', 'ok');
       } catch (err) {
+        if (S.state.campaign !== camp) return;
         S.toast('Suggest failed' + (err && err.error ? ': ' + err.error : ''), 'error');
       } finally {
         suggestBtn.disabled = false;
@@ -491,13 +506,14 @@
         S.toast('Type a seed first — the form needs a seed.', 'error');
         return;
       }
+      const camp = S.state.campaign;
       const body = { seed: seed, force: forceTgl ? !!forceTgl.checked : false };
       const options = collectSteerOptions(wrap);
       if (options) body.options = options;
       // reenable: false — without force checked the button must stay dead
       // after one run (the replace-the-world escape hatch is the checkbox)
       S.runJob({
-        path: S.campUrl('/world'),
+        path: '/api/campaign/' + encodeURIComponent(camp) + '/world',
         body: body,
         btn: btn, errBox: errBox, log: log, reenable: false,
         doneMsg: (r) => {
@@ -506,8 +522,9 @@
             (r.settlements != null ? r.settlements + ' settlements' : 'done');
         },
         failLabel: 'World generation failed'
-      }).then(() => {
-        S.showTab('maps'); // full re-render: hero, burg list, geography
+      }).then((result) => {
+        if (!result) return;
+        S.rerenderIfCurrent('maps', camp); // full re-render: hero, burg list, geography
       }).catch(() => {
         btn.disabled = forceTgl ? !forceTgl.checked : false;
       });
@@ -534,12 +551,14 @@
     const log = makeLogBox(wrap);
     btn.addEventListener('click', async () => {
       if (btn.disabled) return;
+      const camp = S.state.campaign;
       S.runJob({
-        path: S.campUrl('/maps/world-map'),
+        path: '/api/campaign/' + encodeURIComponent(camp) + '/maps/world-map',
         body: {}, btn: btn, errBox: errBox, log: log
-      }).then(() => {
+      }).then((result) => {
+        if (!result) return;
         S.toast('World map rendered', 'ok');
-        S.showTab('maps'); // hero re-checks world/map.svg on render
+        S.rerenderIfCurrent('maps', camp); // hero re-checks world/map.svg on render
       }).catch(() => {});
     });
     return wrap;
@@ -553,6 +572,7 @@
       container.appendChild(S.noCampaign());
       return;
     }
+    const camp = S.state.campaign;
 
     const root = S.el('<div class="tab-root"></div>');
     container.appendChild(root);
@@ -647,15 +667,18 @@
     root.appendChild(burgPanel);
 
     await refreshCities();
+    if (S.state.campaign !== camp) return;
 
     try {
-      geoData = await S.api(S.campUrl('/geography'));
+      geoData = await S.api('/api/campaign/' + encodeURIComponent(camp) + '/geography');
     } catch (err) {
+      if (S.state.campaign !== camp) return;
       if (!err || err.status !== 404) {
         burgSlot.innerHTML = '';
         burgSlot.appendChild(S.errorPanel(err, "Burgs come from geography; it could not be loaded."));
       }
     }
+    if (S.state.campaign !== camp) return;
 
     worldSlot.innerHTML = '';
     worldSlot.appendChild(worldGenForm(geoData));

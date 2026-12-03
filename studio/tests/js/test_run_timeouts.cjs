@@ -93,9 +93,9 @@ async function main() {
     // the poll call shape, pinned against the source (core.js initializes
     // the DOM at load, so the runJob wiring is checked as text — same
     // rule as the durations contract)
-    assert.ok(/path: S\.campUrl\('\/simulation\/week'\),[\s\S]*?timeoutMs: S\.weekPollTimeoutMs\(sim\.run_contract, 1\),/.test(sim),
+    assert.ok(/path: S\.campUrl\('\/simulation\/week'(?:,\s*camp)?\),[\s\S]*?timeoutMs: S\.weekPollTimeoutMs\(sim\.run_contract, 1\),/.test(sim),
       'the week POST passes timeoutMs sized by the run contract');
-    assert.ok(/path: S\.campUrl\('\/simulation\/forecast'\),[\s\S]*?timeoutMs: S\.weekPollTimeoutMs\(contract, n\),/.test(sim),
+    assert.ok(/path: S\.campUrl\('\/simulation\/forecast'(?:,\s*camp)?\),[\s\S]*?timeoutMs: S\.weekPollTimeoutMs\(contract, n\),/.test(sim),
       'the forecast POST keeps its per-week scaling, now from the contract');
     return null;
   });
