@@ -55,7 +55,11 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import sys
+import tempfile
+import threading
+import uuid
 import zipfile
 
 
@@ -71,20 +75,25 @@ EXCLUDES = [
     # trail material (campaigns/.gitignore) — and a restored stale ACTIVE
     # forecast would block new forecasts until someone finds and discards it
     "__pycache__/*",
+    "*/__pycache__/*",
     "*.pyc",
     "*.tmp",
     "*.bak",
     "*.log",
     ".git/*",
+    "*/.git/*",
     ".gitignore",
+    "*/.gitignore",
     ".obsidian/*",  # Obsidian's own workspace chrome: canon.WORKSPACE_IGNORE
-    # declares the folder chalk (the workspace gitignore), so the export
-    # trust boundary agrees with the git one (ticket 64)
+    "*/.obsidian/*",  # depth-agnostic parity with canon (e.g. lore/.obsidian/)
     "llm.env*",  # a dropped credential never rides along — at any depth:
-    "*/llm.env*",  # fnmatch anchors at the string start, so the top-level
-    # pattern alone would miss a copy nested deeper in the tree
+    "*/llm.env*",
 ]
 SCHEMA_VERSION = 1
+
+# Zip-bomb ceilings for restore() (ticket 73; patchable in tests).
+MAX_RESTORE_FILES = 10_000
+MAX_RESTORE_BYTES = 512 * 1024 * 1024  # 512 MiB
 
 # How long export waits for the campaign lock (a week job holds it for the
 # job's whole run — past this, refusing honestly beats blocking a watched
@@ -92,9 +101,27 @@ SCHEMA_VERSION = 1
 # short interactive writers.
 EXPORT_LOCK_WAIT_S = 10.0
 
+_EXCLUDED_DIR_SEGS = {
+    ".git", ".obsidian", ".studio-transactions", ".studio-jobs", "__pycache__",
+}
+_EXCLUDED_SUFFIXES = (".pyc", ".tmp", ".bak", ".log")
+_LOAD_CHECK_LOCK = threading.Lock()
+
 
 def excluded(rel: str) -> bool:
-    return any(fnmatch.fnmatch(rel, pat) for pat in EXCLUDES)
+    """Case-insensitive, depth-aware exclusion check across all platforms."""
+    norm = str(rel or "").replace("\\", "/")
+    parts = [p.lower() for p in norm.split("/") if p]
+    if any(p.rstrip(" .") in _EXCLUDED_DIR_SEGS for p in parts):
+        return True
+    if any(p == ".gitignore" or p.startswith("llm.env") for p in parts):
+        return True
+    if len(parts) >= 2 and parts[0] == "simulation" and parts[1] == "forecasts":
+        return True
+    if parts and parts[-1].endswith(_EXCLUDED_SUFFIXES):
+        return True
+    return any(fnmatch.fnmatchcase(norm.lower(), pat.lower())
+               for pat in EXCLUDES)
 
 
 def sha256(data: bytes) -> str:
@@ -139,12 +166,17 @@ def export(campaign: str, out: pathlib.Path) -> pathlib.Path:
     import spine
     root = spine.campaigns_root()
     check_campaign_name(campaign)
+    try:
+        campaign = spine.canonical_name(campaign)
+    except spine.CampaignNotFound:
+        pass
     camp_dir = root / campaign
     if not (camp_dir / "campaign.yaml").is_file():
         print(f"error: no such campaign: {campaign} (under {root})",
               file=sys.stderr)
         raise SystemExit(1)
-    if _inside(out.resolve(), camp_dir.resolve()):
+    camp_resolved = camp_dir.resolve()
+    if _inside(out.resolve(), camp_resolved):
         print(f"error: --out {out} is inside the campaign directory "
               f"({camp_dir}) — the archive would swallow itself; choose a "
               "destination outside the campaign",
@@ -160,9 +192,17 @@ def export(campaign: str, out: pathlib.Path) -> pathlib.Path:
     try:
         payloads = {}
         for p in sorted(camp_dir.rglob("*")):
+            rel = p.relative_to(camp_dir).as_posix()
+            if p.is_symlink():
+                print(f"warning: skipping symlink in campaign: {rel}",
+                      file=sys.stderr)
+                continue
             if not p.is_file():
                 continue
-            rel = p.relative_to(camp_dir).as_posix()
+            if not _inside(p.resolve(), camp_resolved):
+                print(f"warning: skipping path escaping campaign: {rel}",
+                      file=sys.stderr)
+                continue
             if excluded(rel):
                 continue
             payloads[rel] = p.read_bytes()
@@ -182,11 +222,20 @@ def export(campaign: str, out: pathlib.Path) -> pathlib.Path:
         "files": {rel: sha256(data) for rel, data in payloads.items()},
     }
     out.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr(MANIFEST, json.dumps(manifest, indent=2,
-                                        ensure_ascii=False))
-        for rel in sorted(payloads):
-            z.writestr(CAMPAIGN_PREFIX + rel, payloads[rel])
+    fd, tmp_name = tempfile.mkstemp(dir=str(out.parent),
+                                    prefix=out.name + ".", suffix=".tmp")
+    os.close(fd)
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(MANIFEST, json.dumps(manifest, indent=2,
+                                            ensure_ascii=False))
+            for rel in sorted(payloads):
+                z.writestr(CAMPAIGN_PREFIX + rel, payloads[rel])
+        spine._replace_with_retry(tmp_path, out)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     print(f"exported {len(payloads)} file(s) -> {out}")
     print("note: git history (campaigns/.git) is NOT included; a same-disk "
           "archive is an export, not a backup — copy it elsewhere yourself.")
@@ -210,18 +259,23 @@ def _load_manifest(z: zipfile.ZipFile) -> dict:
 
 def _safe_member(name: str) -> str | None:
     """The campaign-relative path for a zip member, or None for non-campaign
-    members (the manifest). Any traversal or absolute path is a refusal —
-    including a drive-qualified one: on Windows `Path(x) / "C:/evil"` IS
-    `C:/evil`, so a `:` anywhere in a relative path is refused outright."""
+    members (the manifest). Rejects traversal, empty/`./` segments, drive
+    colons, backslashes, control chars, trailing dots/spaces, and Windows
+    reserved device names."""
+    import spine
     if name == MANIFEST:
         return None
     if not name.startswith(CAMPAIGN_PREFIX):
         raise SystemExit(f"error: unexpected member in archive: {name}")
     rel = name[len(CAMPAIGN_PREFIX):]
-    if (not rel or rel.startswith("/") or ".." in rel.split("/")
-            or "\\" in rel or ":" in rel
+    if (not rel or rel.startswith("/") or "\\" in rel or ":" in rel
             or any(ord(ch) < 32 for ch in rel)):
         raise SystemExit(f"error: unsafe path in archive: {name}")
+    for seg in rel.split("/"):
+        if (not seg or seg in (".", "..")
+                or seg != seg.rstrip(" .")
+                or spine.windows_hostile_stem(pathlib.Path(seg).stem)):
+            raise SystemExit(f"error: unsafe path in archive: {name}")
     return rel
 
 
@@ -255,31 +309,47 @@ def restore(archive: pathlib.Path, into: pathlib.Path) -> pathlib.Path:
         # so they are neither required from the archive nor re-verified
         wanted = {rel: digest for rel, digest in manifest["files"].items()
                   if not excluded(rel)}
-        # hash-verify everything IN MEMORY before writing anything
+        # hash-verify everything IN MEMORY (single read per member, bounded)
         verified: dict = {}
+        seen_lower: dict = {}
         skipped: list = []
+        total_bytes = 0
         for member in z.namelist():
-            # a hand-zipped campaign folder (Explorer) carries directory
-            # entries; they hold no content — parents are made on write
             if member.startswith(CAMPAIGN_PREFIX) and member.endswith("/"):
                 continue
             rel = _safe_member(member)
             if rel is None:
                 continue
             if excluded(rel):
-                skipped.append(rel)  # a hash does not make noise canon
+                skipped.append(rel)
                 continue
+            low = rel.lower()
+            if low in seen_lower:
+                raise SystemExit(
+                    f"error: case-colliding members in archive: "
+                    f"{seen_lower[low]!r} and {rel!r}")
+            seen_lower[low] = rel
             expected = wanted.get(rel)
             if expected is None:
                 raise SystemExit(
                     f"error: {rel} is in the archive but not in the "
                     "manifest — refusing an unverified member")
-            actual = sha256(z.read(member))
+            if len(verified) >= MAX_RESTORE_FILES:
+                raise SystemExit(
+                    f"error: archive exceeds maximum file count "
+                    f"({MAX_RESTORE_FILES})")
+            data = z.read(member)
+            total_bytes += len(data)
+            if total_bytes > MAX_RESTORE_BYTES:
+                raise SystemExit(
+                    f"error: archive exceeds maximum restored size "
+                    f"({MAX_RESTORE_BYTES} bytes)")
+            actual = sha256(data)
             if actual != expected:
                 raise SystemExit(
                     f"error: hash mismatch for {rel} — the archive is "
                     "corrupt or tampered with")
-            verified[rel] = z.read(member)
+            verified[rel] = data
         if skipped:
             print("warning: skipped excluded member(s) — the export never "
                   "includes these and neither does a restore: "
@@ -290,20 +360,26 @@ def restore(archive: pathlib.Path, into: pathlib.Path) -> pathlib.Path:
                 "error: the archive is missing manifest file(s): "
                 + ", ".join(sorted(missing)))
         into.mkdir(parents=True, exist_ok=True)
-        for rel, data in sorted(verified.items()):
-            dest = target / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
-        # re-verify what landed on disk matches the manifest byte for byte
-        for rel, expected in wanted.items():
-            actual = sha256((target / rel).read_bytes())
-            if actual != expected:
-                raise SystemExit(
-                    f"error: post-write verification failed for {rel}")
+        staging = into / f".restore-{campaign}-{uuid.uuid4().hex[:8]}"
+        staged_target = staging / campaign
+        try:
+            staged_target.mkdir(parents=True, exist_ok=True)
+            for rel, data in sorted(verified.items()):
+                dest = staged_target / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+            for rel, expected in wanted.items():
+                actual = sha256((staged_target / rel).read_bytes())
+                if actual != expected:
+                    raise SystemExit(
+                        f"error: post-write verification failed for {rel}")
+            load_check(staging, campaign)
+            staged_target.rename(target)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     print(f"restored {len(verified)} file(s) -> {target}")
     print("note: this restore carries NO git history (see the manifest) — "
           "the restored campaign's undo trail starts fresh.")
-    load_check(target.parent, campaign)
     return target
 
 
@@ -311,20 +387,21 @@ def load_check(parent: pathlib.Path, campaign: str) -> None:
     """Open the restored campaign with the app's own loaders — a restore
     that cannot be loaded fails loudly, here, not at the table."""
     import spine
-    saved = spine.CAMPAIGNS_ROOT
-    spine.CAMPAIGNS_ROOT = parent
-    try:
-        spine.require_campaign(campaign)
-        meta = spine.load_campaign_yaml(campaign)
-        state = spine.load_state(campaign)
-        pages = spine.entity_pages(campaign)
-        chron = spine.chronicles(campaign)
-    except spine.CampaignError as e:
-        print(f"error: the restored campaign does not load: {e}",
-              file=sys.stderr)
-        raise SystemExit(1)
-    finally:
-        spine.CAMPAIGNS_ROOT = saved
+    with _LOAD_CHECK_LOCK:
+        saved = spine.CAMPAIGNS_ROOT
+        spine.CAMPAIGNS_ROOT = parent
+        try:
+            spine.require_campaign(campaign)
+            meta = spine.load_campaign_yaml(campaign)
+            state = spine.load_state(campaign)
+            pages = spine.entity_pages(campaign)
+            chron = spine.chronicles(campaign)
+        except spine.CampaignError as e:
+            print(f"error: the restored campaign does not load: {e}",
+                  file=sys.stderr)
+            raise SystemExit(1)
+        finally:
+            spine.CAMPAIGNS_ROOT = saved
     print(f"load check OK: {meta.get('title') or campaign} — "
           f"{len(state.get('factions', []))} faction(s), "
           f"{len(pages)} entity page(s), {len(chron)} chronicle(s)")

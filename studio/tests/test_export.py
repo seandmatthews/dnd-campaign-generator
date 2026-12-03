@@ -475,3 +475,160 @@ def test_export_with_no_arguments_lists_the_campaigns(client, tmp_spine_root,
     assert "testvale" in out, "the fixture campaign is named"
     assert "export one with:  export.cmd <name>" in out
     assert str(root) in out, "the campaigns' location is said"
+
+
+# ------------------------------------------- ticket 73: export/restore trust
+
+
+def test_restore_blocks_dot_slash_nested_and_case_excludes(
+        client, tmp_spine_root, monkeypatch, tmp_path):
+    """Ticket 73: ./ and // bypasses are refused by _safe_member, while
+    nested lore/.obsidian/ and uppercase LLM.ENV are skipped on all OSes."""
+    _make_campaigns(tmp_spine_root, monkeypatch)
+    archive = tmp_path / "testvale.zip"
+    export_campaign.main(["testvale", "--out", str(archive)])
+
+    # 1. ./ and // members must be refused as unsafe paths
+    for tricky in ("campaign/./.git/config", "campaign//llm.env"):
+        bad = tmp_path / "tricky.zip"
+        with zipfile.ZipFile(archive) as zin, zipfile.ZipFile(bad, "w") as zout:
+            manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
+            for item in zin.namelist():
+                if item != "manifest.json":
+                    zout.writestr(item, zin.read(item))
+            rel = tricky[len("campaign/"):]
+            manifest["files"][rel] = export_campaign.sha256(b"evil")
+            zout.writestr(tricky, b"evil")
+            zout.writestr("manifest.json", json.dumps(manifest))
+        try:
+            export_campaign.restore(bad, tmp_path / "out_bad")
+        except SystemExit as e:
+            assert "unsafe path" in str(e), (tricky, e)
+        else:
+            raise AssertionError(f"accepted tricky path: {tricky}")
+
+    # 2. Nested lore/.obsidian/ and uppercase LLM.ENV are excluded (skipped)
+    hand = tmp_path / "hand_nested.zip"
+    extras = {
+        "lore/.obsidian/workspace.json": b'{"ok": false}',
+        "LLM.ENV": b"LLM_API_KEY=leak",
+        "lore/.GIT/config": b"[core]",
+    }
+    with zipfile.ZipFile(archive) as zin, zipfile.ZipFile(hand, "w") as zout:
+        manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
+        for item in zin.namelist():
+            if item != "manifest.json":
+                zout.writestr(item, zin.read(item))
+        for rel, data in extras.items():
+            manifest["files"][rel] = export_campaign.sha256(data)
+            zout.writestr("campaign/" + rel, data)
+        zout.writestr("manifest.json", json.dumps(manifest))
+    fresh = tmp_path / "restored_nested"
+    export_campaign.restore(hand, fresh)
+    for rel in extras:
+        assert not (fresh / "testvale" / rel).exists(), rel
+
+
+def test_export_skips_symlinks_and_nested_obsidian(
+        client, tmp_spine_root, monkeypatch, tmp_path):
+    """Ticket 73: export excludes lore/.obsidian/ and skips symlinks."""
+    root = _make_campaigns(tmp_spine_root, monkeypatch)
+    camp = root / "testvale"
+    (camp / "lore" / ".obsidian").mkdir(parents=True, exist_ok=True)
+    (camp / "lore" / ".obsidian" / "app.json").write_text("{}", encoding="utf-8")
+
+    # Simulate symlinked file pointing outside campaign via mock (works on
+    # Windows even without Developer Mode symlink privilege)
+    outside = camp / "lore" / "fake-link.md"
+    outside.write_text("SECRET_TARGET", encoding="utf-8")
+    real_is_symlink = pathlib.Path.is_symlink
+
+    def fake_is_symlink(self):
+        if self.name == "fake-link.md":
+            return True
+        return real_is_symlink(self)
+
+    out = tmp_path / "exp.zip"
+    with mock.patch.object(pathlib.Path, "is_symlink", fake_is_symlink):
+        export_campaign.export("testvale", out)
+    with zipfile.ZipFile(out) as z:
+        names = "\n".join(z.namelist())
+    assert ".obsidian" not in names
+    assert "fake-link.md" not in names
+
+
+def test_restore_atomic_and_rejects_hostile_members(
+        client, tmp_spine_root, monkeypatch, tmp_path):
+    """Ticket 73: restore rejects reserved Windows names, case-colliding
+    members, and oversized archives, and leaves no partial dir under --into
+    if load_check fails."""
+    _make_campaigns(tmp_spine_root, monkeypatch)
+    archive = tmp_path / "testvale.zip"
+    export_campaign.main(["testvale", "--out", str(archive)])
+
+    # 1. Reserved Windows name refused
+    bad_win = tmp_path / "bad_win.zip"
+    with zipfile.ZipFile(archive) as zin, zipfile.ZipFile(bad_win, "w") as zout:
+        manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
+        for item in zin.namelist():
+            if item != "manifest.json":
+                zout.writestr(item, zin.read(item))
+        manifest["files"]["lore/CON.md"] = export_campaign.sha256(b"x")
+        zout.writestr("campaign/lore/CON.md", b"x")
+        zout.writestr("manifest.json", json.dumps(manifest))
+    try:
+        export_campaign.restore(bad_win, tmp_path / "out_win")
+    except SystemExit as e:
+        assert "unsafe path" in str(e)
+    else:
+        raise AssertionError("CON.md accepted")
+
+    # 2. Case-colliding members refused
+    bad_case = tmp_path / "bad_case.zip"
+    with zipfile.ZipFile(archive) as zin, zipfile.ZipFile(bad_case, "w") as zout:
+        manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
+        for item in zin.namelist():
+            if item != "manifest.json":
+                zout.writestr(item, zin.read(item))
+        for nm, body in (("lore/Dup.md", b"a"), ("lore/dup.md", b"b")):
+            manifest["files"][nm] = export_campaign.sha256(body)
+            zout.writestr("campaign/" + nm, body)
+        zout.writestr("manifest.json", json.dumps(manifest))
+    try:
+        export_campaign.restore(bad_case, tmp_path / "out_case")
+    except SystemExit as e:
+        assert "case-colliding" in str(e)
+    else:
+        raise AssertionError("case collision accepted")
+
+    # 3. Oversized archive refused
+    monkeypatch.setattr(export_campaign, "MAX_RESTORE_BYTES", 10)
+    try:
+        export_campaign.restore(archive, tmp_path / "out_big")
+    except SystemExit as e:
+        assert "maximum restored size" in str(e)
+    else:
+        raise AssertionError("oversized archive accepted")
+    monkeypatch.undo()
+
+    # 4. Atomic staging: if load_check fails, into/<campaign> does not exist
+    bad_load = tmp_path / "bad_load.zip"
+    with zipfile.ZipFile(archive) as zin, zipfile.ZipFile(bad_load, "w") as zout:
+        manifest = json.loads(zin.read("manifest.json").decode("utf-8"))
+        for item in zin.namelist():
+            if item == "manifest.json":
+                continue
+            data = b":::not valid yaml::: [[\n" if item == "campaign/campaign.yaml" else zin.read(item)
+            if item == "campaign/campaign.yaml":
+                manifest["files"]["campaign.yaml"] = export_campaign.sha256(data)
+            zout.writestr(item, data)
+        zout.writestr("manifest.json", json.dumps(manifest))
+    into_fail = tmp_path / "out_fail"
+    try:
+        export_campaign.restore(bad_load, into_fail)
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("corrupt campaign.yaml should fail load_check")
+    assert not (into_fail / "testvale").exists()
+    assert not list(into_fail.glob(".restore-*"))

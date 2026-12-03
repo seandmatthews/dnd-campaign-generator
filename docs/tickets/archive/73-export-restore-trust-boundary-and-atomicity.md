@@ -1,6 +1,6 @@
 # 73 — Close `export_campaign.py` trust-boundary bypasses, symlink exfil, and partial restores
 
-**Status:** proposed
+**Status:** completed (2026-12-02; 21/21 passed in `studio/tests/test_export.py`)
 **Priority:** P1 — `./` prefix bypasses all `EXCLUDES` on restore; `lore/.obsidian/` leaks on export; symlinks exfiltrate host files; restore is non-atomic and vulnerable to zip bombs
 **Area:** `studio/export_campaign.py`
 **Found by:** adversarial review 2026-12-02
@@ -38,6 +38,13 @@
 
 ## Acceptance criteria
 
-- [ ] `restore()` skips/refuses `campaign/./.git/config`, `campaign//llm.env`, `campaign/lore/.obsidian/workspace.json`, and uppercase `campaign/LLM.ENV` (even on POSIX) — pinned by `studio/tests/test_export.py::test_restore_blocks_dot_slash_nested_and_case_excludes`
-- [ ] `export()` refuses/skips symlinks escaping the campaign root and excludes `lore/.obsidian/` — pinned by `studio/tests/test_export.py::test_export_skips_symlinks_and_nested_obsidian`
-- [ ] `restore()` rejects Windows reserved filenames, case-colliding members, and oversized archives, and leaves no partial directory under `--into` when `load_check()` or write fails — pinned by `studio/tests/test_export.py::test_restore_atomic_and_rejects_hostile_members`
+- [x] `restore()` skips/refuses `campaign/./.git/config`, `campaign//llm.env`, `campaign/lore/.obsidian/workspace.json`, and uppercase `campaign/LLM.ENV` (even on POSIX) — pinned by `studio/tests/test_export.py::test_restore_blocks_dot_slash_nested_and_case_excludes`
+- [x] `export()` refuses/skips symlinks escaping the campaign root and excludes `lore/.obsidian/` — pinned by `studio/tests/test_export.py::test_export_skips_symlinks_and_nested_obsidian`
+- [x] `restore()` rejects Windows reserved filenames, case-colliding members, and oversized archives, and leaves no partial directory under `--into` when `load_check()` or write fails — pinned by `studio/tests/test_export.py::test_restore_atomic_and_rejects_hostile_members`
+
+## Implementation notes (2026-12-02)
+
+- Made `excluded()` in `studio/export_campaign.py` segment-aware and case-insensitive across all platforms (blocking `.git`, `.obsidian`, `.studio-transactions`, `.studio-jobs`, `__pycache__`, `.gitignore`, `llm.env*` at any depth, plus `simulation/forecasts/` and noise suffixes).
+- Hardened `_safe_member()` to reject `.`, `..`, empty (`//`) segments, trailing dots/spaces, and Windows reserved device names (`spine.windows_hostile_stem`).
+- Hardened `export()` to canonicalize campaign names, skip symlinks and out-of-tree paths, and write archives atomically via `mkstemp` + `_replace_with_retry`.
+- Hardened `restore()` to read each member once, enforce `MAX_RESTORE_FILES` (10,000) and `MAX_RESTORE_BYTES` (512 MiB), reject case-colliding members, stage into a temporary sibling directory, verify hashes + `load_check()` (guarded by `_LOAD_CHECK_LOCK`), and atomically rename into place with guaranteed staging cleanup on failure.
