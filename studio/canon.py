@@ -25,10 +25,12 @@ Rules of the road:
 """
 
 import logging
+import os
 import re
 import shutil
 import subprocess
 import threading
+import time
 
 import spine
 
@@ -56,8 +58,11 @@ _SNAPSHOT_LOCK = threading.Lock()
 
 def _git(root, *args: str) -> tuple:
     try:
-        proc = subprocess.run([GIT, *args], cwd=str(root),
-                              capture_output=True, text=True, timeout=120)
+        env = {**os.environ, "LC_ALL": "C"}
+        proc = subprocess.run(
+            [GIT, *args], cwd=str(root), env=env,
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120)
     except (OSError, subprocess.SubprocessError) as e:
         return -1, "", str(e)
     return proc.returncode, proc.stdout, proc.stderr
@@ -65,15 +70,15 @@ def _git(root, *args: str) -> tuple:
 
 def _ensure_repo(root) -> bool:
     """The campaigns root must be a git repository: init it on demand and
-    give it a usable commit identity if none is configured."""
-    if (root / ".git").exists():
-        return True
-    rc, out, err = _git(root, "init")
-    if rc != 0:
-        log.warning("canon snapshot skipped (git init failed in %s): %s",
-                    root, (err or out).strip()[-300:])
-        return False
-    log.info("campaigns workspace initialized as its own git repo (%s)", root)
+    give it a usable commit identity if none is configured (including on a
+    pre-existing .git repo whose owner left user.email unset)."""
+    if not (root / ".git").exists():
+        rc, out, err = _git(root, "init")
+        if rc != 0:
+            log.warning("canon snapshot skipped (git init failed in %s): %s",
+                        root, (err or out).strip()[-300:])
+            return False
+        log.info("campaigns workspace initialized as its own git repo (%s)", root)
     rc, out, _ = _git(root, "config", "--get", "user.email")
     if rc != 0 or not out.strip():
         _git(root, "config", "user.name", "Campaign Studio")
@@ -81,6 +86,20 @@ def _ensure_repo(root) -> bool:
         log.info("campaigns repo: local commit identity set "
                  "(Campaign Studio <studio@localhost>) — git had none")
     return True
+
+
+def _acquire_snapshot_file_lock(root, timeout_s: float = 30.0):
+    """Cross-process serialization over campaigns/.git so a standalone CLI
+    snapshot and the studio server do not race on .git/index.lock."""
+    lock_path = root / ".locks" / ".git-snapshot.lock"
+    deadline = time.monotonic() + timeout_s
+    while True:
+        fh, held = spine.try_file_lock(lock_path)
+        if not held:
+            return fh, True
+        if time.monotonic() >= deadline:
+            return None, False
+        time.sleep(0.05)
 
 
 def ensure_workspace_ignore(root) -> None:
@@ -146,14 +165,23 @@ def snapshot_result(campaign_name: str, message: str) -> dict:
         return {"state": "failed", "commit": None,
                 "detail": f"unknown campaign: {campaign_name}"}
     root = d.parent
-    if not _ensure_repo(root):
-        return {"state": "unavailable", "commit": None,
-                "detail": "the campaigns workspace could not be initialized "
-                          "as a git repository"}
-
     with _SNAPSHOT_LOCK:
-        ensure_workspace_ignore(root)
-        return _snapshot_locked(root, campaign_name, message)
+        fh, ok = _acquire_snapshot_file_lock(root)
+        if not ok:
+            log.warning("canon snapshot skipped (%s): cross-process git "
+                        "snapshot lock stayed busy", campaign_name)
+            return {"state": "failed", "commit": None,
+                    "detail": "another process is snapshotting the campaigns "
+                              "repository — retry the snapshot"}
+        try:
+            if not _ensure_repo(root):
+                return {"state": "unavailable", "commit": None,
+                        "detail": "the campaigns workspace could not be initialized "
+                                  "as a git repository"}
+            ensure_workspace_ignore(root)
+            return _snapshot_locked(root, campaign_name, message)
+        finally:
+            spine.release_file_lock(fh)
 
 
 def _snapshot_locked(root, campaign_name: str, message: str) -> dict:

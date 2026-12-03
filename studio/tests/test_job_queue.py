@@ -585,3 +585,105 @@ def test_proposal_flow_409_carries_the_wait_line(tmp_spine_root):
     finally:
         release.set()
     assert jobs.wait_all(timeout=15.0)
+
+
+def test_queue_canonicalization_release_error_and_gc(
+        tmp_spine_root, client, monkeypatch):
+    """Ticket 78:
+    1. jobs.py canonicalizes campaign names (case/dot aliases share one queue).
+    2. A failing release() hook never wedges queue.current.
+    3. Cancel vs pre-run error never leaves status='cancelled' with error!=None.
+    4. GC evicts by _finish_seq (finish order, not started timestamp).
+    5. job_history.estimate() never creates .studio-jobs/ directories on read
+       and job_history.record() ignores non-finite durations.
+    """
+    # 1. Queue canonicalization across case/dot aliases
+    gate = threading.Event()
+    started_first = threading.Event()
+
+    def first_fn(log):
+        started_first.set()
+        gate.wait(timeout=10)
+        return {"n": 1}
+
+    jid1, pos1 = jobs.submit_queued("TESTVALE.", "map-city", first_fn)
+    assert pos1 == 0
+    assert started_first.wait(timeout=5)
+    jid2, pos2 = jobs.submit_queued("testvale", "map-city", lambda log: {"n": 2})
+    assert pos2 == 1, "case/dot alias must share the same campaign queue"
+    snap = jobs.queue_snapshot("TestVale.")
+    assert snap["running"] and snap["running"]["id"] == jid1
+    assert [q["id"] for q in snap["queued"]] == [jid2]
+    gate.set()
+    assert wait_for_job(client, jid2, timeout=10.0)["status"] == "done"
+
+    # 2. Failing release() hook must not wedge queue.current
+    def bad_before(log, entry):
+        def broken_release():
+            raise RuntimeError("release exploded")
+        return broken_release
+
+    jid3, _ = jobs.submit_queued("testvale", "map-city",
+                                 lambda log: {"ok": True},
+                                 before_run=bad_before)
+    assert wait_for_job(client, jid3, timeout=10.0)["status"] == "done"
+    jid4, _ = jobs.submit_queued("testvale", "map-city",
+                                 lambda log: {"ok": "after"})
+    assert wait_for_job(client, jid4, timeout=10.0)["result"] == {"ok": "after"}
+    assert jobs.queue_snapshot("testvale")["running"] is None
+
+    # 3. Cancel racing a pre-run error keeps status='cancelled' and error=None
+    entered_before = threading.Event()
+    proceed_fail = threading.Event()
+
+    def racing_before(log, entry):
+        entered_before.set()
+        proceed_fail.wait(timeout=10)
+        raise RuntimeError("boom after cancel")
+
+    jid5, _ = jobs.submit_queued("testvale", "map-city", lambda log: {},
+                                 before_run=racing_before)
+    assert entered_before.wait(timeout=5)
+    assert jobs.cancel(jid5) == "cancelled"
+    proceed_fail.set()
+    assert jobs.wait_all(timeout=10.0)
+    rec5 = jobs.get(jid5)
+    assert rec5["status"] == "cancelled" and rec5["error"] is None, rec5
+
+    # 4. GC evicts by _finish_seq (oldest-finished first, not oldest-started)
+    monkeypatch.setattr(jobs, "JOB_CAP", 3)
+    with jobs._LOCK:
+        jobs._JOBS.clear()
+        for idx, (jid, started, fseq) in enumerate([
+            ("long-just-finished", "2020-01-01T00:00:00+00:00", 50),
+            ("short-old-1",        "2026-01-01T00:00:01+00:00", 10),
+            ("short-old-2",        "2026-01-01T00:00:02+00:00", 20),
+            ("short-old-3",        "2026-01-01T00:00:03+00:00", 30),
+        ]):
+            j = jobs._new_job("map-city", "testvale")
+            j["id"] = jid
+            j["status"] = "done"
+            j["started"] = started
+            j["_finish_seq"] = fseq
+            jobs._JOBS[jid] = j
+        jobs._gc_locked()
+        remaining = set(jobs._JOBS.keys())
+    assert "long-just-finished" in remaining, remaining
+    assert "short-old-1" not in remaining, remaining
+
+    # 5. job_history.estimate() creates NO dirs on read; record() rejects NaN/Inf
+    ghost = tmp_spine_root / "ghostcamp"
+    assert not ghost.exists()
+    assert job_history.estimate("ghostcamp", "sim-week") is None
+    assert not ghost.exists(), "estimate() must not create nonexistent campaign dirs"
+    testvale_hist_dir = tmp_spine_root / "testvale" / job_history.DIR_NAME
+    if testvale_hist_dir.exists():
+        import shutil
+        shutil.rmtree(testvale_hist_dir)
+    assert job_history.estimate("testvale", "sim-week") is None
+    assert not testvale_hist_dir.exists(), \
+        "estimate() must not create .studio-jobs/ on read"
+    job_history.record("testvale", "sim-week", float("nan"))
+    job_history.record("testvale", "sim-week", float("inf"))
+    job_history.record("testvale", "sim-week", -5.0)
+    assert job_history.estimate("testvale", "sim-week") is None

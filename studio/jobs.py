@@ -49,10 +49,36 @@ def _now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
 
+def _canon(campaign: str | None) -> str | None:
+    """Canonicalize a campaign name so case/trailing-dot aliases share ONE
+    queue and ONE job-lookup key."""
+    if not campaign:
+        return campaign
+    try:
+        import spine
+        return spine.canonical_name(campaign)
+    except Exception:  # noqa: BLE001 — fallback if spine cannot resolve
+        return campaign
+
+
 def _mark_finished(job: dict) -> None:
     """Stamp the final state's place in the finish order. Callers hold
     _LOCK (every finish site below already does)."""
     job["_finish_seq"] = next(_FINISH_SEQ)
+
+
+def _gc_locked() -> None:
+    """Drop the oldest finished job records past JOB_CAP, ordered by
+    _finish_seq (finish order, not start order — a long-running job that
+    just finished must not be evicted ahead of an earlier-finished short job).
+    Caller holds _LOCK."""
+    if len(_JOBS) <= JOB_CAP:
+        return
+    finished = [j for j in _JOBS.values() if j["status"] in FINAL_STATES]
+    finished.sort(
+        key=lambda j: j["_finish_seq"] if j["_finish_seq"] is not None else -1)
+    for old in finished[:len(_JOBS) - JOB_CAP]:
+        _JOBS.pop(old["id"], None)
 
 
 def _new_job(kind: str, campaign: str | None = None) -> dict:
@@ -132,12 +158,7 @@ def _execute(job: dict, fn):
         # long-lived server — keep only the newest JOB_CAP records.
         with _LOCK:
             job["_log_all"] = None
-            if len(_JOBS) > JOB_CAP:
-                finished = [j for j in _JOBS.values()
-                            if j["status"] in FINAL_STATES]
-                finished.sort(key=lambda j: j["started"])
-                for old in finished[:len(_JOBS) - JOB_CAP]:
-                    _JOBS.pop(old["id"], None)
+            _gc_locked()
 
 
 def submit(kind: str, fn, campaign: str | None = None) -> str:
@@ -146,6 +167,7 @@ def submit(kind: str, fn, campaign: str | None = None) -> str:
     No queue: the job starts immediately (the direct path used by tests
     and non-campaign work — campaign mutations go through submit_queued)."""
 
+    campaign = _canon(campaign)
     job = _new_job(kind, campaign)
     with _LOCK:
         _JOBS[job["id"]] = job
@@ -235,42 +257,59 @@ class _CampaignQueue:
                 release = entry["before_run"](log=_logfn(job), entry=entry) \
                     if entry.get("before_run") else None
             except _Cancelled:
-                with self.mu:
-                    self.pending.popleft()
                 with _LOCK:
+                    with self.mu:
+                        self.pending.popleft()
                     if job["status"] == "queued":
                         job["status"] = "cancelled"
                         _mark_finished(job)
                         job["_log_all"] = None
+                        _gc_locked()
                 continue
             except Exception as e:  # noqa: BLE001 — it never started
-                with self.mu:
-                    self.pending.popleft()
                 with _LOCK:
-                    job["error"] = f"{type(e).__name__}: {e}"
-                    job["status"] = "error"
-                    _mark_finished(job)
-                    job["_log_all"] = None
+                    with self.mu:
+                        self.pending.popleft()
+                    if job["status"] == "queued":
+                        job["error"] = f"{type(e).__name__}: {e}"
+                        job["status"] = "error"
+                        _mark_finished(job)
+                        job["_log_all"] = None
+                        _gc_locked()
                 _log.error("job %s (%s) never started: %s",
                            job["id"], job["kind"], e)
                 continue
-            with self.mu:
-                self.pending.popleft()
-                if entry["cancelled"]:
-                    # cancelled while the turn was being taken: the record
-                    # is already flipped — give the turn back untouched
-                    if release is not None:
+            release_cancelled = False
+            with _LOCK:
+                with self.mu:
+                    self.pending.popleft()
+                    if entry["cancelled"] or job["status"] != "queued":
+                        release_cancelled = True
+                    else:
+                        self.current = job
+                        job["status"] = "running"  # atomic with the pop
+            if release_cancelled:
+                # cancelled while the turn was being taken: the record
+                # is already flipped — give the turn back untouched
+                if release is not None:
+                    try:
                         release()
-                    continue
-                self.current = job
-                job["status"] = "running"  # atomic with the pop
+                    except Exception as e:  # noqa: BLE001 — never wedge queue
+                        _log.error("job %s (%s) release hook failed: %s",
+                                   job["id"], job["kind"], e)
+                continue
             try:
                 _execute(job, fn)
             finally:
-                if release is not None:
-                    release()
-                with self.mu:
-                    self.current = None
+                try:
+                    if release is not None:
+                        release()
+                except Exception as e:  # noqa: BLE001 — never wedge queue
+                    _log.error("job %s (%s) release hook failed: %s",
+                               job["id"], job["kind"], e)
+                finally:
+                    with self.mu:
+                        self.current = None
 
 
 class _Cancelled(Exception):
@@ -286,15 +325,16 @@ def take_turn(log, entry, lock, heartbeat_s: float = 5.0,
     log (six short acquire attempts per line — cancel checks stay 5 s
     apart). Returns with the lock HELD; max_wait_s is the dead-man cap for
     a lock that never frees (a wedged external process)."""
-    waited = 0.0
-    since_heartbeat = 0
+    started = time.monotonic()
+    last_heartbeat = started
+    heartbeat_interval = heartbeat_s * 6
     while not lock.acquire(True, heartbeat_s):
         if entry["cancelled"]:
             raise _Cancelled()
-        waited += heartbeat_s
-        since_heartbeat += 1
-        if since_heartbeat >= 6:
-            since_heartbeat = 0
+        now = time.monotonic()
+        waited = now - started
+        if now - last_heartbeat >= heartbeat_interval:
+            last_heartbeat = now
             log(f"still waiting for the campaign lock ({waited / 60:.0f} "
                 "minutes so far) — the job runs when the current one "
                 "finishes")
@@ -310,6 +350,7 @@ def take_turn(log, entry, lock, heartbeat_s: float = 5.0,
 
 
 def _queue(campaign: str) -> _CampaignQueue:
+    campaign = _canon(campaign)
     with _QUEUES_GUARD:
         return _QUEUES.setdefault(campaign, _CampaignQueue(campaign))
 
@@ -321,6 +362,7 @@ def submit_queued(campaign: str, kind: str, fn, before_run=None) -> tuple[str, i
     release callable; the drainer calls it when the job ends. Returns
     (job_id, position) — position = how many jobs must finish before this
     one starts (0 = it is next onto an idle campaign)."""
+    campaign = _canon(campaign)
     job = _new_job(kind, campaign)
     with _LOCK:
         _JOBS[job["id"]] = job
@@ -333,20 +375,23 @@ def submit_queued(campaign: str, kind: str, fn, before_run=None) -> tuple[str, i
 def cancel(job_id: str) -> str:
     """Cancel a queued job (dequeue + status cancelled). Returns
     "cancelled", "not_queued" (already running/finished — or a job that
-    never sat in a queue), or "unknown" for a dead id. The record flip
-    happens under _LOCK like every other job-record mutation (the queue's
-    cancel only touches queue state — see _CampaignQueue.cancel)."""
+    never sat in a queue), or "unknown" for a dead id. Status check, queue
+    dequeue, and status flip happen atomically under _LOCK -> q.mu (the
+    single lock order this module keeps)."""
+    cancelled_kind = None
     with _LOCK:
         job = _JOBS.get(job_id)
-    if job is None:
-        return "unknown"
-    q = job.get("_queue")
-    if q is not None and q.cancel(job):
-        with _LOCK:
+        if job is None:
+            return "unknown"
+        q = job.get("_queue")
+        if job["status"] == "queued" and q is not None and q.cancel(job):
             job["status"] = "cancelled"
             _mark_finished(job)
             job["_log_all"] = None
-        _log.info("job %s (%s) cancelled while queued", job_id, job["kind"])
+            _gc_locked()
+            cancelled_kind = job["kind"]
+    if cancelled_kind is not None:
+        _log.info("job %s (%s) cancelled while queued", job_id, cancelled_kind)
         return "cancelled"
     return "not_queued"
 
@@ -377,6 +422,7 @@ def running_jobs(campaign: str | None = None,
                  kinds: tuple | None = None) -> list:
     """Public records of currently RUNNING jobs — what a 409 was blocked
     BY. Filter by campaign and/or kind tuple; order is registration order."""
+    campaign = _canon(campaign) if campaign is not None else None
     with _LOCK:
         jobs = [j for j in _JOBS.values()
                 if j["status"] == "running"
@@ -387,17 +433,18 @@ def running_jobs(campaign: str | None = None,
 
 def queue_snapshot(campaign: str) -> dict:
     """The campaign's queue for the UI strip: the running job (if any) and
-    the still-pending ones with their positions. Queue state is read under
-    the queue's own lock into plain refs, then published under _LOCK — the
-    two locks are never held in the opposite order anywhere."""
-    q = _QUEUES.get(campaign)
-    current, pending = None, []
-    if q is not None:
-        with q.mu:
-            current = q.current
-            pending = [entry["job"] for entry in q.pending]
+    the still-pending ones with their positions. Lock order is _LOCK -> q.mu,
+    matching every other path in this module."""
+    campaign = _canon(campaign)
+    with _QUEUES_GUARD:
+        q = _QUEUES.get(campaign)
     out = {"campaign": campaign, "running": None, "queued": []}
     with _LOCK:
+        current, pending = None, []
+        if q is not None:
+            with q.mu:
+                current = q.current
+                pending = [entry["job"] for entry in q.pending]
         if current is not None:
             out["running"] = _public(current)
         for job in pending:
@@ -412,6 +459,7 @@ def last_finished(campaign: str, kinds: tuple | None = None) -> dict:
     tab renders a failed map job as a persistent section error that
     survives a reload and clears when a later run of that kind finishes
     (ticket 41). Same in-memory lifetime as every job record."""
+    campaign = _canon(campaign)
     with _LOCK:
         newest: dict = {}
         for job in _JOBS.values():

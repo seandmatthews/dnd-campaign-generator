@@ -143,3 +143,48 @@ def test_ignore_ensure_failure_never_blocks_the_snapshot(
     (root / "testvale" / "lore" / "timeline.yaml").write_text(
         "entries:\n  - id: t0001\n", encoding="utf-8")
     assert canon.snapshot("testvale", "campaign/testvale: despite furniture")
+
+
+def test_canon_utf8_locale_and_init_locking(tmp_path, monkeypatch):
+    """Ticket 78: canon._git() decodes UTF-8 safely with LC_ALL=C (never
+    crashing on Windows cp1252-undefined bytes), and _ensure_repo() runs
+    INSIDE _SNAPSHOT_LOCK (and sets local identity even on pre-existing
+    repos)."""
+    root = _campaigns_root(tmp_path)
+    monkeypatch.setattr(canon, "AVAILABLE", True)
+    monkeypatch.setattr(spine, "CAMPAIGNS_ROOT", root)
+
+    captured_kwargs = []
+    real_run = subprocess.run
+
+    def spying_run(cmd, *a, **kw):
+        captured_kwargs.append(dict(kw))
+        return real_run(cmd, *a, **kw)
+
+    lock_held_during_ensure = []
+    real_ensure = canon._ensure_repo
+
+    def spying_ensure(r):
+        lock_held_during_ensure.append(canon._SNAPSHOT_LOCK.locked())
+        return real_ensure(r)
+
+    monkeypatch.setattr(canon.subprocess, "run", spying_run)
+    monkeypatch.setattr(canon, "_ensure_repo", spying_ensure)
+
+    # Smart quotes / em-dash in commit message and filename content
+    (root / "testvale" / "lore" / "quote.md").write_text(
+        "He said \u201cHello \u2014 world\u201d\n", encoding="utf-8")
+    res = canon.snapshot_result(
+        "testvale", "campaign/testvale: \u201csmart\u201d quote \u2014 test")
+    assert res["state"] == "committed", res
+    assert lock_held_during_ensure == [True], \
+        "_ensure_repo() must run inside _SNAPSHOT_LOCK"
+    assert captured_kwargs, "expected git invocations"
+    for kw in captured_kwargs:
+        assert kw.get("encoding") == "utf-8"
+        assert kw.get("errors") == "replace"
+        assert (kw.get("env") or {}).get("LC_ALL") == "C"
+
+    # Second snapshot with no change cleanly reports no_change under LC_ALL=C
+    res2 = canon.snapshot_result("testvale", "campaign/testvale: noop")
+    assert res2["state"] == "no_change", res2

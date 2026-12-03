@@ -161,12 +161,9 @@ class CampaignLock:
         if _FILE_LOCK == "none" or self._no_file_lock:
             return True
         lock_path = self._lock_file()
-        # ONE open, inside the degrade handler (ticket 13): a transient
-        # OSError on ANY open — the bootstrap, or a Windows sharing
-        # violation on the lock file itself — degrades loudly to
-        # process-local locking instead of escaping as a 500. The handle
-        # is held for the lock's lifetime (retries lock and unlock THE
-        # SAME handle; reopening per attempt only churned handles).
+        # Bootstrap the locks directory once; an unwritable/invalid locks
+        # root (e.g. read-only checkout or path blocked by a file) degrades
+        # loudly to process-local locking.
         try:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             gitignore = lock_path.parent / ".gitignore"
@@ -174,14 +171,33 @@ class CampaignLock:
                 # lock files are runtime state: keep them out of the
                 # campaigns repo's git status
                 gitignore.write_text("*\n", encoding="utf-8")
-            fh = open(lock_path, "a+b")  # noqa: SIM115 — the handle is held
-            # for the lock's lifetime and closed by release()
         except OSError as e:
-            # an unwritable locks root (read-only checkout?) must not block
-            # every mutation: degrade to process-local exclusion, loudly once
             self._no_file_lock = True
-            _log.warning("campaign lock file %s unusable (%s) — falling "
-                         "back to process-local locking only", lock_path, e)
+            _log.warning("campaign lock root %s unusable (%s) — falling "
+                         "back to process-local locking only",
+                         lock_path.parent, e)
+            return True
+        # Retry transient open() OSErrors (e.g. Windows AV sharing violation)
+        # briefly; if it still fails, degrade to process-local exclusion for
+        # THIS acquisition only instead of setting a permanent sticky
+        # _no_file_lock flag that disables cross-process locking until restart.
+        fh = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                fh = open(lock_path, "a+b")  # noqa: SIM115 — the handle is held
+                # for the lock's lifetime and closed by release()
+                break
+            except OSError as e:
+                last_err = e
+                if not blocking or attempt == 2 or (
+                        deadline is not None and time.monotonic() >= deadline):
+                    break
+                time.sleep(0.05)
+        if fh is None:
+            _log.warning("campaign lock file %s temporarily unusable (%s) — "
+                         "falling back to process-local locking for this "
+                         "acquisition", lock_path, last_err)
             return True
         while True:
             try:

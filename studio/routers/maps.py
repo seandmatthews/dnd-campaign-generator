@@ -503,11 +503,11 @@ def ensure_site_slugs(name: str):
                 done += 1
             except OSError:
                 pass  # vanished mid-list (concurrent rename) — never a 500
+        if done:
+            canon.snapshot(name, f"campaign/{name}: slug site artifact basenames "
+                                 f"({done} file(s) renamed for vault-unique embeds)")
     finally:
         lock.release()
-    if done:
-        canon.snapshot(name, f"campaign/{name}: slug site artifact basenames "
-                             f"({done} file(s) renamed for vault-unique embeds)")
     return done
 
 

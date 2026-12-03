@@ -97,8 +97,8 @@ def _spawn_publisher(name: str, home: Path, cmd: list[str], what: str,
             raise HTTPException(
                 status_code=500,
                 detail=f"could not start the avtt companion: {e}")
-    if proc.returncode == 0:
-        canon.snapshot(name, snapshot_msg)
+        if proc.returncode == 0:
+            canon.snapshot(name, snapshot_msg)
     return {"ok": proc.returncode == 0, "exit_code": proc.returncode,
             "stdout": proc.stdout, "stderr": proc.stderr}
 

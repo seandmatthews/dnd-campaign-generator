@@ -16,6 +16,7 @@ roster change cannot produce a silly extrapolation.
 
 import datetime
 import json
+import math
 import statistics
 import threading
 
@@ -63,11 +64,15 @@ def _root(name: str):
 
 
 def _load(name: str) -> dict:
+    """Read-only history load: never creates directories or .gitignore on
+    read paths (even for nonexistent campaigns)."""
     try:
-        doc = json.loads(
-            (_root(name) / FILE_NAME).read_text(encoding="utf-8"))
+        p = spine.campaign_dir(name) / DIR_NAME / FILE_NAME
+        if not p.is_file():
+            return {}
+        doc = json.loads(p.read_text(encoding="utf-8"))
         return doc if isinstance(doc, dict) else {}
-    except (OSError, ValueError):
+    except (spine.CampaignError, OSError, ValueError):
         return {}
 
 
@@ -86,13 +91,17 @@ def record(name: str, kind: str, duration_s: float) -> None:
     """Append one finished run's duration (best-effort: history is an
     optimization, and a failure here must never read as a job failure)."""
     try:
+        val = float(duration_s)
+        if not math.isfinite(val) or val < 0:
+            return
+        name = spine.canonical_name(name)
         with _WRITE_LOCK:
             doc = _load(name)
             entries = doc.get(kind)
             if not isinstance(entries, list):
                 entries = []
             entries.append({
-                "s": round(float(duration_s), 1),
+                "s": round(val, 1),
                 "roster": roster_of(name) if kind in ROSTER_SCALED else None,
                 "at": datetime.datetime.now(
                     datetime.timezone.utc).isoformat(timespec="seconds"),
@@ -107,7 +116,8 @@ def record(name: str, kind: str, duration_s: float) -> None:
 
 def _scaled_seconds(entry: dict, kind: str, roster_now: int | None) -> float:
     s = entry.get("s")
-    if not isinstance(s, (int, float)) or s <= 0:
+    if isinstance(s, bool) or not isinstance(s, (int, float)) \
+            or not math.isfinite(s) or s <= 0:
         return 0.0
     if kind not in ROSTER_SCALED:
         return float(s)

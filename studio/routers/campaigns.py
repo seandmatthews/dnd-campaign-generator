@@ -36,7 +36,8 @@ def create_campaign(body: NewCampaign):
     with store_errors(spine.CampaignError,
                       conflict=(spine.CampaignExists,)):
         created = spine.create_campaign(body.name.strip(), body.title)
-    canon.snapshot(created["name"], f"campaign/{created['name']}: created")
+    with spine.campaign_lock(created["name"]):
+        canon.snapshot(created["name"], f"campaign/{created['name']}: created")
     return created
 
 

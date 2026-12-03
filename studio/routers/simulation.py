@@ -532,9 +532,6 @@ def post_week(name: str, body: WeekBody):
         # run_week_proposal clears it in its finally on every exit path.
         with engines.engine_lock_logged(log, "a week run or forecast",
                                         holder=name):
-            engines.write_week_flag(name)
-            log(f"week run flagged ({engines.WEEK_FLAG_NAME}) — a boot after "
-                "a crash restores the engine home from its backup")
             result = engines.run_week_proposal(name, d, log)
         if auto_accept:
             # loud, and only behind the explicit checkbox: publish the
@@ -1138,9 +1135,6 @@ def post_forecast(name: str, body: ForecastBody):
         # and run_forecast's finally always covers the clear.
         with engines.engine_lock_logged(log, "a week run or forecast",
                                         holder=name):
-            engines.write_week_flag(name)
-            log(f"forecast flagged ({engines.WEEK_FLAG_NAME}) — a boot after "
-                "a crash restores the engine home from its backup")
             return engines.run_forecast(name, d, body.weeks, log)
 
     return submit_campaign_job("forecast", name, job)

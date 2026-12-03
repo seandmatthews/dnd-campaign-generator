@@ -325,3 +325,181 @@ def test_recover_campaign_defers_when_the_lock_cannot_be_taken(
         lock.release()
     assert out.get("skipped") is True
     assert out["recovered"] == [] and out["conflicts"] == []
+
+
+# ------------------------------------------- Ticket 78: locking & lifecycle
+
+
+def test_campaign_lock_transient_open_error_not_sticky(
+        tmp_spine_root, monkeypatch):
+    """Ticket 78: a transient OSError on open(lock_path) (e.g. Windows AV
+    sharing violation) degrades for THAT acquisition only — never setting a
+    sticky _no_file_lock flag — so the next acquire() recovers cross-process
+    file locking."""
+    lock = spine.campaign_lock("transientvale")
+    real_open = open
+    fail_lock_open = True
+
+    def flaky_open(file, *a, **kw):
+        if fail_lock_open and str(file).endswith("transientvale.lock"):
+            raise PermissionError("simulated AV sharing violation")
+        return real_open(file, *a, **kw)
+
+    with mock.patch("builtins.open", side_effect=flaky_open):
+        assert lock.acquire(blocking=False) is True
+        try:
+            assert lock._no_file_lock is False, \
+                "transient open() failure must not stick _no_file_lock"
+            assert lock._fh is None
+        finally:
+            lock.release()
+
+    # Once the transient error clears, the next acquire takes the real file lock
+    fail_lock_open = False
+    assert lock.acquire(blocking=False) is True
+    try:
+        assert lock._no_file_lock is False
+        assert lock._fh is not None, \
+            "cross-process file locking must recover on the next acquisition"
+    finally:
+        lock.release()
+
+
+def test_engine_lock_deadlock_bak_order_and_watchdog(
+        tmp_spine_root, monkeypatch):
+    """Ticket 78:
+    1. engine_lock_logged() releases ENGINE_LOCK even if release_file_lock raises.
+    2. copy_state_in(..., flag_campaign=...) writes state.yaml.bak atomically
+       BEFORE writing .week-run-flag.
+    3. _run() watchdog never falsely marks an exited rc=0 process as timed out.
+    """
+    import sys
+
+    home = tmp_spine_root / "engine-home"
+    chron = tmp_spine_root / "chronicle"
+    monkeypatch.setattr(engines, "ENGINE_HOME", home)
+    monkeypatch.setattr(engines, "CHRONICLE_HOME", chron)
+
+    # 1. Nested try/finally prevents ENGINE_LOCK deadlock on unlock OSError
+    def broken_release(fh):
+        try:
+            if fh is not None:
+                fh.close()
+        finally:
+            raise OSError("simulated unlock failure")
+
+    with mock.patch.object(spine, "release_file_lock", broken_release):
+        try:
+            with engines.engine_lock_logged(lambda _m: None, "test",
+                                            holder="testvale"):
+                assert engines.ENGINE_LOCK.locked()
+                assert engines.ENGINE_LOCK.holder == "testvale"
+        except OSError:
+            pass
+    assert not engines.ENGINE_LOCK.locked(), \
+        "ENGINE_LOCK must be released even when release_file_lock() raises"
+    assert engines.ENGINE_LOCK.holder is None
+
+    # 2. state.yaml.bak lands atomically BEFORE .week-run-flag is written
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "state.yaml").write_text("meta:\n  clock:\n    week: 1\n",
+                                     encoding="utf-8")
+    order = []
+    real_copy_atomic = engines.copy_file_atomic
+    real_write_flag = engines.write_week_flag
+
+    def spy_copy(src, dst):
+        if dst.name == "state.yaml.bak":
+            assert not engines.week_flag_path().exists(), \
+                ".week-run-flag must not exist before state.yaml.bak is written"
+            order.append("bak")
+        return real_copy_atomic(src, dst)
+
+    def spy_flag(name):
+        assert engines.engine_state_backup_path().is_file(), \
+            "state.yaml.bak must already exist when .week-run-flag is written"
+        order.append("flag")
+        return real_write_flag(name)
+
+    with mock.patch.object(engines, "copy_file_atomic", spy_copy), \
+            mock.patch.object(engines, "write_week_flag", spy_flag):
+        engines.copy_state_in("testvale", flag_campaign="testvale")
+    assert order == ["bak", "flag"], order
+    engines.clear_week_flag("testvale")
+
+    # 3. Fast rc=0 child is never falsely flipped to rc=124 even if watchdog
+    # callback fires right after exit
+    rc, lines = engines._run(
+        [sys.executable, "-c", "print('ok')"],
+        cwd=tmp_spine_root, timeout=10, on_line=None)
+    assert rc == 0 and lines == ["ok"], (rc, lines)
+
+    # Also verify watchdog callback is a no-op once proc has exited (poll != None)
+    captured_timer_cb = []
+    real_timer = threading.Timer
+
+    class LateFiringTimer:
+        def __init__(self, interval, fn):
+            captured_timer_cb.append(fn)
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            # Simulate a watchdog callback firing right as the child exits
+            captured_timer_cb[-1]()
+
+    with mock.patch.object(engines.threading, "Timer", LateFiringTimer):
+        rc2, lines2 = engines._run(
+            [sys.executable, "-c", "print('done')"],
+            cwd=tmp_spine_root, timeout=10, on_line=None)
+    assert rc2 == 0, (rc2, lines2)
+    assert not any("killed after" in ln for ln in lines2), lines2
+
+
+def test_snapshots_run_inside_campaign_lock(client, tmp_spine_root, monkeypatch):
+    """Ticket 78: table._spawn_publisher, common.ensure_entities_migrated,
+    maps.ensure_site_slugs, and campaigns.create_campaign all call
+    canon.snapshot() while holding the campaign lock."""
+    import canon
+    from routers import common, maps, table
+
+    observed = []
+
+    def spy_snapshot(name, msg):
+        observed.append((name, msg, spine.campaign_lock(name).locked()))
+        return "abc1234"
+
+    monkeypatch.setattr(canon, "snapshot", spy_snapshot)
+
+    # 1. campaigns.create_campaign
+    r = client.post("/api/campaigns", json={"name": "locksnap", "title": "LS"})
+    assert r.status_code == 201, r.text
+    assert observed and observed[-1][0] == "locksnap" and observed[-1][2] is True
+
+    # 2. common.ensure_entities_migrated
+    (tmp_spine_root / "locksnap" / "lore" / "entities.yaml").write_text(
+        "npcs:\n  - name: Mara\n", encoding="utf-8")
+    observed.clear()
+    written = common.ensure_entities_migrated("locksnap")
+    assert written is not None and written >= 1
+    assert observed and observed[-1][2] is True, observed
+
+    # 3. maps.ensure_site_slugs
+    site_dir = tmp_spine_root / "locksnap" / "maps" / "sites" / "old-keep"
+    site_dir.mkdir(parents=True, exist_ok=True)
+    (site_dir / "scene.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    observed.clear()
+    renamed = maps.ensure_site_slugs("locksnap")
+    assert renamed == 1
+    assert observed and observed[-1][2] is True, observed
+
+    # 4. table._spawn_publisher
+    observed.clear()
+    fake_proc = mock.Mock(returncode=0, stdout="ok\n", stderr="")
+    with mock.patch.object(table.subprocess, "run", return_value=fake_proc):
+        out = table._spawn_publisher(
+            "locksnap", tmp_spine_root, ["echo"], "preset publish",
+            "campaign/locksnap: publish presets")
+    assert out["ok"] is True
+    assert observed and observed[-1][2] is True, observed

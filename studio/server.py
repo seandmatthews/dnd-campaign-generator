@@ -43,6 +43,7 @@ from starlette.staticfiles import StaticFiles
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import jobs
 import publication
 import proposal_flows
 import sessions
@@ -138,6 +139,11 @@ async def lifespan(_app: FastAPI):
                         camp["name"], ", ".join(recovered["conflicts"]))
     log.info("campaign studio up — http://127.0.0.1:%d", PORT)
     yield
+    cancelled = jobs.cancel_queued()
+    killed = engines.terminate_active_subprocesses()
+    if cancelled or killed:
+        log.info("campaign studio shutdown: cancelled %d queued job(s), "
+                 "terminated %d active subprocess(es)", cancelled, killed)
 
 
 app = FastAPI(title="Campaign Studio", version="0.1.0", lifespan=lifespan)

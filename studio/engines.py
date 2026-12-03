@@ -61,6 +61,25 @@ VERIFICATION = PARENT / "verification"
 # call time.
 ENGINE_HOME = spine.data_root() / "engine-home"
 CHRONICLE_HOME = spine.data_root() / "chronicle"
+_DEFAULT_ENGINE_HOME = ENGINE_HOME
+_DEFAULT_CHRONICLE_HOME = CHRONICLE_HOME
+
+
+def engine_home() -> Path:
+    """Resolve the shared engine home at call time: honors test monkeypatches
+    of engines.ENGINE_HOME while otherwise tracking spine.data_root() live."""
+    if ENGINE_HOME != _DEFAULT_ENGINE_HOME:
+        return ENGINE_HOME
+    return spine.data_root() / "engine-home"
+
+
+def chronicle_home() -> Path:
+    """Resolve the shared chronicle output dir at call time: honors test
+    monkeypatches of engines.CHRONICLE_HOME while otherwise tracking
+    spine.data_root() live."""
+    if CHRONICLE_HOME != _DEFAULT_CHRONICLE_HOME:
+        return CHRONICLE_HOME
+    return spine.data_root() / "chronicle"
 
 _log = logging.getLogger("studio.engines")
 
@@ -81,43 +100,63 @@ _log = logging.getLogger("studio.engines")
 # `with ENGINE_LOCK:`) — the probes treat that as cross-campaign, which is
 # today's behavior for any unknown holder.
 class _HolderTrackingLock:
-    """threading.Lock plus the holding campaign's name. acquire() takes the
-    same (blocking, timeout) shape as threading.Lock plus an optional holder
-    recorded for probes to read; release() clears it. The context-manager
-    form acquires without a holder (unknown), exactly like a bare lock."""
+    """Lock plus the holding campaign's name. acquire() takes the same
+    (blocking, timeout) shape as threading.Lock plus an optional holder
+    recorded atomically alongside the held state; release() clears both.
+    The context-manager form acquires without a holder (unknown), exactly
+    like a bare lock."""
 
     def __init__(self):
-        self._lock = threading.Lock()
-        self._mu = threading.Lock()
+        self._cond = threading.Condition(threading.Lock())
+        self._held = False
         self._holder = None
 
     def acquire(self, blocking=True, timeout=-1, holder=None) -> bool:
-        ok = self._lock.acquire(blocking, timeout)
-        if ok:
-            with self._mu:
+        with self._cond:
+            if not blocking:
+                if self._held:
+                    return False
+                self._held = True
                 self._holder = holder
-        return ok
+                return True
+            deadline = None if (timeout is None or timeout < 0) \
+                else (time.monotonic() + timeout)
+            while self._held:
+                if deadline is None:
+                    self._cond.wait()
+                else:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    self._cond.wait(rem)
+            self._held = True
+            self._holder = holder
+            return True
 
     def release(self) -> None:
-        with self._mu:
+        with self._cond:
+            if not self._held:
+                raise RuntimeError("release unlocked lock")
+            self._held = False
             self._holder = None
-        self._lock.release()
+            self._cond.notify()
 
     def locked(self) -> bool:
-        return self._lock.locked()
+        with self._cond:
+            return self._held
 
     @property
     def holder(self):
         """The campaign name the current holder passed, or None (unknown)."""
-        with self._mu:
+        with self._cond:
             return self._holder
 
     def __enter__(self):
-        self._lock.acquire()
+        self.acquire()
         return self
 
     def __exit__(self, *exc):
-        self._lock.release()
+        self.release()
 
 
 ENGINE_LOCK = _HolderTrackingLock()
@@ -134,9 +173,17 @@ def run_py(engine_root: Path, script: str, *args, timeout: int = 600,
 def node_executable() -> str:
     """The node binary Popen can actually launch. CreateProcess (Popen with
     shell=False) resolves only .exe, while shutil.which honors PATHEXT and
-    can hand back a version manager's .cmd shim — doctor would green-light
-    it and every map job would die with 'engine not found for node'."""
-    return shutil.which("node.exe") or shutil.which("node") or "node"
+    can hand back a version manager's .cmd/.bat shim — doctor would
+    green-light it and every map job would die with WinError 193."""
+    if os.name == "nt":
+        exe = shutil.which("node.exe")
+        if exe:
+            return exe
+        cand = shutil.which("node")
+        if cand and Path(cand).suffix.lower() not in (".cmd", ".bat"):
+            return cand
+        return "node"
+    return shutil.which("node") or "node"
 
 
 def run_node(engine_root: Path, *args, timeout: int = 600, on_line=None,
@@ -170,7 +217,8 @@ def fmg_checkout_version(root: Path | None = None) -> str | None:
         try:
             proc = subprocess.run(["git", "describe", "--tags"],
                                   cwd=str(root), capture_output=True,
-                                  text=True, timeout=15)
+                                  text=True, encoding="utf-8",
+                                  errors="replace", timeout=15)
             if proc.returncode == 0 and (proc.stdout or "").strip():
                 return proc.stdout.strip()
         except (OSError, subprocess.TimeoutExpired):
@@ -198,8 +246,8 @@ def week_flag_path() -> Path:
     """Marker for a week run in flight (the engine job writes it once it
     HOLDS the engine home and removes it on every exit path; server.py
     restores the engine home on boot when it is left behind). Read at call
-    time so tests can relocate engines.ENGINE_HOME."""
-    return ENGINE_HOME / WEEK_FLAG_NAME
+    time so tests can relocate engines.ENGINE_HOME or CAMPAIGN_DATA_ROOT."""
+    return engine_home() / WEEK_FLAG_NAME
 
 
 def engine_home_lock_path() -> Path:
@@ -207,8 +255,8 @@ def engine_home_lock_path() -> Path:
     ENGINE_LOCK excludes this process's threads only, and the home is also
     touched by the engine's standalone CLIs (tick.py --live, effects.py
     --apply) as separate processes. Read at call time so tests can
-    relocate engines.ENGINE_HOME."""
-    return ENGINE_HOME / ENGINE_HOME_LOCK_NAME
+    relocate engines.ENGINE_HOME or CAMPAIGN_DATA_ROOT."""
+    return engine_home() / ENGINE_HOME_LOCK_NAME
 
 
 def engine_home_lock_held() -> bool:
@@ -219,17 +267,17 @@ def engine_home_lock_held() -> bool:
 
 # The rest of the engine home's layout is owned HERE the same way: routers
 # and the doctor must rebuild none of it. All read at call time so tests can
-# relocate ENGINE_HOME / CHRONICLE_HOME.
+# relocate ENGINE_HOME / CHRONICLE_HOME or CAMPAIGN_DATA_ROOT.
 
 def engine_state_path() -> Path:
     """The shared engine home's scratch state.yaml (campaigns own canon)."""
-    return ENGINE_HOME / "state.yaml"
+    return engine_home() / "state.yaml"
 
 
 def engine_state_backup_path() -> Path:
     """The pre-copy-in engine state, kept so a boot after a crashed week can
     restore the home (restore_interrupted_week)."""
-    return ENGINE_HOME / "state.yaml.bak"
+    return engine_home() / "state.yaml.bak"
 
 
 def engine_replay_path(week) -> Path:
@@ -237,7 +285,7 @@ def engine_replay_path(week) -> Path:
     the proposal bundle). Reruns version like chronicles — after a rewind
     and re-run the record is week-N-2.yaml — so return the highest suffix
     present; a fresh week still resolves to plain week-N.yaml."""
-    d = ENGINE_HOME / "replay"
+    d = engine_home() / "replay"
     best = d / f"week-{week}.yaml"
     n = 2
     while (d / f"week-{week}-{n}.yaml").is_file():
@@ -247,7 +295,7 @@ def engine_replay_path(week) -> Path:
 
 
 def engine_chronicle_dir() -> Path:
-    return CHRONICLE_HOME
+    return chronicle_home()
 
 
 def map_sites_dir() -> Path:
@@ -304,6 +352,47 @@ def tail_detail(lines: list, n: int = 8) -> str:
     return " | ".join(lines[-n:])
 
 
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set = set()
+
+
+def _kill_proc_tree(proc) -> None:
+    """Terminate a child process and its descendants without hanging
+    indefinitely if taskkill stalls."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), 9)  # SIGKILL
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
+def terminate_active_subprocesses() -> int:
+    """Shutdown hook: terminate every live engine subprocess spawned via
+    _run() so server teardown never leaves orphaned child trees running."""
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    killed = 0
+    for p in procs:
+        if p.poll() is None:
+            _kill_proc_tree(p)
+            killed += 1
+    return killed
+
+
 def _run(cmd: list, cwd: Path, timeout: int, on_line, env: dict = None) -> tuple:
     # CAMPAIGN_DATA_ROOT is set on EVERY engine subprocess (ticket 35): the
     # engine and battlemap CLIs resolve their homes from the env — they do
@@ -320,37 +409,31 @@ def _run(cmd: list, cwd: Path, timeout: int, on_line, env: dict = None) -> tuple
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
             # POSIX: the child gets its own process group so the timeout
-            # kill can take the whole tree (see _kill); Windows uses
-            # taskkill /T and must not pass this flag
+            # kill can take the whole tree (see _kill_proc_tree); Windows
+            # uses taskkill /T and must not pass this flag
             start_new_session=(os.name != "nt"),
         )
     except FileNotFoundError as e:
         raise RuntimeError(f"engine not found for {' '.join(cmd[:2])}: {e}")
 
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+
     lines = collections.deque(maxlen=RUN_LINE_CAP)
     dropped = 0
-    timed_out = threading.Event()
+    state_mu = threading.Lock()
+    exited = False
+    timed_out = False
 
-    def _kill():
-        timed_out.set()
-        # kill the whole tree: vitest/node children inherit the stdout pipe,
-        # and an orphaned worker holding it never lets the reader loop reach
-        # EOF — the thread (and with it ENGINE_LOCK) hangs until restart
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           capture_output=True)
-        else:
-            # the child leads its own process group (start_new_session), so
-            # killpg reaches grandchildren; the old bare proc.kill() left
-            # them orphaned on the pipe, wedging ENGINE_LOCK until restart.
-            # Already-dead children race here — a lookup miss means nothing
-            # is left to kill.
-            try:
-                os.killpg(os.getpgid(proc.pid), 9)  # SIGKILL
-            except (ProcessLookupError, PermissionError):
-                proc.kill()
+    def _on_timeout():
+        nonlocal timed_out
+        with state_mu:
+            if exited or proc.poll() is not None:
+                return
+            timed_out = True
+        _kill_proc_tree(proc)
 
-    watchdog = threading.Timer(timeout, _kill)
+    watchdog = threading.Timer(timeout, _on_timeout)
     watchdog.start()
     try:
         for raw in proc.stdout:
@@ -361,13 +444,30 @@ def _run(cmd: list, cwd: Path, timeout: int, on_line, env: dict = None) -> tuple
             if on_line is not None:
                 on_line(line)
         rc = proc.wait()
+        with state_mu:
+            exited = True
+            did_timeout = timed_out
     except BaseException:
-        _kill()
-        proc.wait()
+        with state_mu:
+            already_done = exited or proc.poll() is not None
+        if not already_done:
+            _kill_proc_tree(proc)
+        try:
+            proc.wait()
+        finally:
+            with state_mu:
+                exited = True
         raise
     finally:
         watchdog.cancel()
-    if timed_out.is_set():
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+    if did_timeout:
         lines.append(f"[studio] engine killed after {timeout}s timeout")
         if rc == 0:  # a killed child usually exits nonzero; 0 still means timeout
             rc = 124
@@ -387,22 +487,28 @@ def copy_file(src: Path, dst: Path) -> Path:
 
 def copy_file_atomic(src: Path, dst: Path) -> Path:
     """copy_file for files a reader may open mid-copy (campaign canon:
-    simulation/state.yaml). tmp + os.replace in the destination's own
-    directory, so a concurrent GET never sees a half-written state and a
-    crash mid-copy never truncates it. The replace retries briefly: a
-    reader holding the destination open makes Windows raise
-    PermissionError for an instant, and the reader is the innocent party."""
+    simulation/state.yaml, engine state.yaml, state.yaml.bak). Unique tmp +
+    os.replace in the destination's own directory, cleaning up tmp on any
+    error so a concurrent GET never sees a half-written state and a crash or
+    failed copy never leaks or collides on a fixed .tmp name."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".tmp")
-    shutil.copy2(src, tmp)
-    for attempt in range(3):
-        try:
-            os.replace(tmp, dst)
-            return dst
-        except PermissionError:
-            if attempt == 2:
-                raise
-            time.sleep(0.05 * (attempt + 1))
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        shutil.copy2(src, tmp)
+        for attempt in range(3):
+            try:
+                os.replace(tmp, dst)
+                return dst
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return dst
 
 
@@ -498,13 +604,13 @@ def week_post_budget(factions: int = WEEK_FACTIONS_DEFAULT) -> int:
 WEEK_ENGINE_MARGIN_S = 600  # scheduler/resolution/chronicle + process spawn
 
 
-def week_timeout_s() -> int:
+def week_timeout_s(factions: int = WEEK_FACTIONS_DEFAULT) -> int:
     """The per-tick watchdog for a live week (and each forecast tick):
     STUDIO_WEEK_TIMEOUT_S when set to a positive int — the one knob —
-    else derived from the engine's own POST ceiling, never a hardcoded
-    guess. A slow-but-working provider must not get the tree killed
-    mid-spend: rc=124 discards a whole week of API spend and the retry
-    re-spends and re-kills."""
+    else derived from the engine's own POST ceiling for `factions` (never
+    frozen at import time). A slow-but-working provider must not get the
+    tree killed mid-spend: rc=124 discards a whole week of API spend and
+    the retry re-spends and re-kills."""
     raw = (os.environ.get("STUDIO_WEEK_TIMEOUT_S") or "").strip()
     try:
         env = int(raw)
@@ -512,10 +618,19 @@ def week_timeout_s() -> int:
             return env
     except ValueError:
         pass
-    return week_post_budget() * LLM_POST_TIMEOUT_S + WEEK_ENGINE_MARGIN_S
+    return week_post_budget(factions) * LLM_POST_TIMEOUT_S + WEEK_ENGINE_MARGIN_S
 
 
-WEEK_TIMEOUT = week_timeout_s()  # the import-time default the flows run under
+WEEK_TIMEOUT = week_timeout_s()  # import-time snapshot (kept for test patches)
+_DEFAULT_WEEK_TIMEOUT = WEEK_TIMEOUT
+
+
+def _effective_week_timeout(factions: int = WEEK_FACTIONS_DEFAULT) -> int:
+    """Call-time week timeout: honors a test monkeypatch of engines.WEEK_TIMEOUT,
+    otherwise computes week_timeout_s(factions) live."""
+    if WEEK_TIMEOUT != _DEFAULT_WEEK_TIMEOUT:
+        return WEEK_TIMEOUT
+    return week_timeout_s(factions)
 
 
 def run_contract() -> dict:
@@ -523,7 +638,7 @@ def run_contract() -> dict:
     the watchdogs use (ticket 55): the per-tick watchdog and the queue
     dead-man cap. The frontend sizes its poll give-up from these instead
     of hardcoding a third number that drifts from both."""
-    return {"week_timeout_s": WEEK_TIMEOUT,
+    return {"week_timeout_s": _effective_week_timeout(),
             "queue_deadline_s": engine_lock_deadline_s()}
 
 
@@ -581,7 +696,7 @@ def engine_lock_deadline_s() -> float:
     """The dead-man cap on a queued engine job's wait for the home: 3x the
     longest legal run (one live week) plus its watchdog margin. A function
     (not a constant) so tests can shrink it too."""
-    return 3 * (WEEK_TIMEOUT + 60)
+    return 3 * (_effective_week_timeout() + 60)
 
 
 @contextlib.contextmanager
@@ -611,33 +726,39 @@ def engine_lock_logged(log, why: str, holder=None):
                 f"minutes — giving up without running anything")
     home = None
     try:
-        home, held = spine.try_file_lock(engine_home_lock_path())
-        if held:
-            raise RuntimeError(
-                "the engine home is held by a process outside the studio (a "
-                "standalone tick.py --live or effects.py --apply run) — let "
-                "it finish, then submit again. Nothing was run or spent.")
-        yield
+        try:
+            home, held = spine.try_file_lock(engine_home_lock_path())
+            if held:
+                raise RuntimeError(
+                    "the engine home is held by a process outside the studio (a "
+                    "standalone tick.py --live or effects.py --apply run) — let "
+                    "it finish, then submit again. Nothing was run or spent.")
+            yield
+        finally:
+            spine.release_file_lock(home)
     finally:
-        spine.release_file_lock(home)
         ENGINE_LOCK.release()
 
 
-def copy_state_in(name: str) -> None:
-    """D4: campaign state.yaml -> engine home, backing up the engine's
-    previous state first, and clearing the home's run OUTPUTS (chronicles,
-    replay trails, a killed run's orphaned state.yaml.*.tmp writes). The
-    home is shared scratch: leftover projection files from a discarded
-    forecast would collide with a real week's chronicle names (-2
-    suffixes) and a stale replay/week-N.yaml would ride into an unrelated
-    campaign's proposal as its replay trail. The copy-in itself is atomic
-    (copy_file_atomic) like every other state write: a crash mid-copy
-    must not truncate the home's state.yaml."""
+def copy_state_in(name: str, flag_campaign: str | None = None) -> None:
+    """D4: campaign state.yaml -> engine home, atomically backing up the
+    engine's previous state FIRST (and writing .week-run-flag AFTER the
+    backup lands if `flag_campaign` is given), then clearing the home's run
+    OUTPUTS (chronicles, replay trails, a killed run's orphaned
+    state.yaml.*.tmp writes). The home is shared scratch: leftover
+    projection files from a discarded forecast would collide with a real
+    week's chronicle names (-2 suffixes) and a stale replay/week-N.yaml
+    would ride into an unrelated campaign's proposal as its replay trail.
+    Both backup and copy-in are atomic (copy_file_atomic): a crash mid-copy
+    must not truncate the home's state.yaml or leave a half-written .bak
+    behind a live .week-run-flag."""
     src = spine.campaign_dir(name) / "simulation" / "state.yaml"
     engine_state = engine_state_path()
     engine_state.parent.mkdir(parents=True, exist_ok=True)
     if engine_state.is_file():
-        copy_file(engine_state, engine_state_backup_path())
+        copy_file_atomic(engine_state, engine_state_backup_path())
+    if flag_campaign is not None:
+        write_week_flag(flag_campaign)
     chronicle_dir = engine_chronicle_dir()
     if chronicle_dir.is_dir():
         for p in chronicle_dir.glob("*.md"):
@@ -650,8 +771,7 @@ def copy_state_in(name: str) -> None:
     # watchdog's own taskkill /F skips it) — sweep the litter beside the
     # other run outputs (ticket 65; the engine's standalone boot sweeps
     # its own copy of the home the same way). state.yaml.bak does not
-    # match the *.tmp pattern and survives, as does an in-flight atomic
-    # copy's fixed-name tmp ("state.yaml.tmp" has no second dot).
+    # match the *.tmp pattern and survives.
     for p in engine_state.parent.glob("state.yaml.*.tmp"):
         p.unlink(missing_ok=True)
     copy_file_atomic(src, engine_state)
@@ -669,18 +789,19 @@ _WEEK_FLAG_LOCK = threading.Lock()
 
 def write_week_flag(name: str) -> None:
     """Mark a week run in flight (content: campaign name + ISO timestamp).
-    Written by the engine job only once it HOLDS the engine home, so the
-    campaign named here is always the run that owns the home — a queued
-    job waiting its turn must not overwrite the running job's attribution
-    (boot restore would blame the wrong campaign)."""
+    Written atomically by the engine job only once it HOLDS the engine home
+    and has atomically backed up state.yaml.bak, so the campaign named here
+    is always the run that owns the home — a queued job waiting its turn
+    must not overwrite the running job's attribution (boot restore would
+    blame the wrong campaign)."""
     with _WEEK_FLAG_LOCK:
         flag = week_flag_path()
         flag.parent.mkdir(parents=True, exist_ok=True)
-        flag.write_text(json.dumps({
+        spine.write_text_atomic(flag, json.dumps({
             "campaign": name,
             "started": datetime.datetime.now(
                 datetime.timezone.utc).isoformat(timespec="seconds"),
-        }, indent=2), encoding="utf-8")
+        }, indent=2))
 
 
 def clear_week_flag(name: str | None = None) -> None:
@@ -708,50 +829,71 @@ def clear_week_flag(name: str | None = None) -> None:
 
 def restore_interrupted_week():
     """Boot-time repair (server.py lifespan): a left-behind week flag means
-    the server died mid-week. Restore the engine home's state.yaml from its
-    .bak (when one exists), delete the flag, and warn loudly. Returns
-    {"campaign","restored"} or None when no flag was left.
-
-    The flag's campaign attribution is trustworthy (ticket 26): it is
-    written only while the engine lock is held, so the name in the flag is
-    always the campaign whose copy-in made the current .bak — restore
-    rolls the home back to exactly the state that campaign found."""
-    flag = week_flag_path()
-    flag = week_flag_path()
-    if not flag.is_file():
-        return None
-    doc = {}
-    try:
-        loaded = json.loads(flag.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            doc = loaded
-    except (OSError, ValueError):
-        pass  # unreadable flag: still restore, still clear
-    name = str(doc.get("campaign") or "unknown")
-    state = engine_state_path()
-    bak = engine_state_backup_path()
-    if bak.is_file():
-        copy_file_atomic(bak, state)
-        _log.warning("interrupted week run for campaign %s — engine home "
-                     "restored", name)
-    else:
-        _log.warning("interrupted week run for campaign %s — no state.yaml.bak "
-                     "in the engine home, leaving it as it stands", name)
-    clear_week_flag()
-    return {"campaign": name, "restored": bak.is_file()}
+    the server died mid-week. Acquire ENGINE_LOCK + the cross-process home
+    lock, restore the engine home's state.yaml from its .bak (when one
+    exists), delete the flag, and warn loudly. Returns {"campaign","restored"}
+    or None when no flag was left (or an external process holds the home)."""
+    with ENGINE_LOCK:
+        home = None
+        try:
+            home, held = spine.try_file_lock(engine_home_lock_path())
+            if held:
+                _log.warning("interrupted week restore skipped: an external "
+                             "process holds the engine home lock")
+                return None
+            flag = week_flag_path()
+            if not flag.is_file():
+                return None
+            doc = {}
+            try:
+                loaded = json.loads(flag.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    doc = loaded
+            except (OSError, ValueError):
+                pass  # unreadable flag: still restore, still clear
+            name = str(doc.get("campaign") or "unknown")
+            state = engine_state_path()
+            bak = engine_state_backup_path()
+            if bak.is_file():
+                copy_file_atomic(bak, state)
+                _log.warning("interrupted week run for campaign %s — engine "
+                             "home restored", name)
+            else:
+                _log.warning("interrupted week run for campaign %s — no "
+                             "state.yaml.bak in the engine home, leaving it "
+                             "as it stands", name)
+            clear_week_flag()
+            return {"campaign": name, "restored": bak.is_file()}
+        finally:
+            spine.release_file_lock(home)
 
 
 # ------------------------------------------------------- chronicle parsing
 
+_CHRONICLE_NAME_RE = re.compile(r"^(\d{4})-(.*?)(?:-(\d+))?\.md$")
+
+
+def _chronicle_rank(chronicle_dir: Path, fn: str) -> tuple:
+    """Deterministic rank for picking the primary chronicle: (week,
+    rerun_suffix, st_mtime, name). A rerun suffix (-2, -3) always beats the
+    unsuffixed file (1) even when both share the same Windows 15.6ms mtime."""
+    m = _CHRONICLE_NAME_RE.match(fn)
+    week = int(m.group(1)) if m else -1
+    rerun = int(m.group(3)) if (m and m.group(3)) else 1
+    try:
+        mtime = (chronicle_dir / fn).stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return (week, rerun, mtime, fn)
+
 
 def chronicle_meta(filenames: list) -> dict | None:
-    """The primary chronicle for a run = the newest new file by mtime
-    (sorted-by-name is wrong for reruns: 0005-a-2.md sorts before
-    0005-a.md). Title parsed from the file's `# Week N — Title` heading."""
+    """The primary chronicle for a run = highest (week, rerun_suffix, mtime,
+    name). Title parsed from the file's `# Week N — Title` heading."""
     if not filenames:
         return None
     chronicle_dir = engine_chronicle_dir()
-    fn = max(filenames, key=lambda f: (chronicle_dir / f).stat().st_mtime)
+    fn = max(filenames, key=lambda f: _chronicle_rank(chronicle_dir, f))
     title = fn
     try:
         for ln in (chronicle_dir / fn).read_text(encoding="utf-8").splitlines()[:1]:
@@ -777,6 +919,58 @@ def held_from_chronicle(path: Path) -> set:
 
 
 # ------------------------------------------------------------ the run flows
+
+
+class _TickStreamObserver:
+    """Inspect tick.py output lines DURING streaming (before RUN_LINE_CAP
+    can drop early HOLDS lines) while deduplicating per-faction holds and
+    tracking the latest LLM meter line."""
+
+    def __init__(self, downstream=None):
+        self._downstream = downstream
+        self.all_held: set[str] = set()
+        self.proposal_failed_factions: set[str] = set()
+        self.proposal_failed_lines: list[str] = []
+        self.scheduler_held: set[str] = set()
+        self.calls: int = 0
+        self.tokens: int = 0
+
+    def _observe(self, line: str) -> None:
+        m = _HOLDS_RE.match(line)
+        if m:
+            fid = m.group(1)
+            self.all_held.add(fid)
+            if "HOLDS (proposal failed" in line:
+                self.proposal_failed_factions.add(fid)
+                if line not in self.proposal_failed_lines:
+                    self.proposal_failed_lines.append(line)
+            else:
+                self.scheduler_held.add(fid)
+        elif "HOLDS (proposal failed" in line:
+            if line not in self.proposal_failed_lines:
+                self.proposal_failed_lines.append(line)
+        mm = _LLM_METER_RE.search(line)
+        if mm:
+            self.calls, self.tokens = int(mm.group(1)), int(mm.group(2))
+
+    def __call__(self, line: str) -> None:
+        self._observe(line)
+        if self._downstream is not None:
+            self._downstream(line)
+
+    def absorb(self, lines: list) -> None:
+        """Fallback for mocked run_py calls that return lines without
+        invoking on_line."""
+        for ln in lines:
+            self._observe(ln)
+
+    def all_failed_or_held(self, n_factions: int) -> bool:
+        if not n_factions or not self.proposal_failed_lines:
+            return False
+        failed_count = len(self.proposal_failed_factions) \
+            if self.proposal_failed_factions else len(self.proposal_failed_lines)
+        other_held = len(self.scheduler_held - self.proposal_failed_factions)
+        return (failed_count + other_held) >= n_factions
 
 
 def run_week_proposal(name: str, d: Path, log) -> dict:
@@ -808,7 +1002,9 @@ def run_week_proposal(name: str, d: Path, log) -> dict:
         }
         chronicle_dir = engine_chronicle_dir()
 
-        copy_state_in(name)
+        copy_state_in(name, flag_campaign=name)
+        log(f"week run flagged ({WEEK_FLAG_NAME}) — a boot after a crash "
+            "restores the engine home from its backup")
         # capture AFTER copy-in: the copy clears the home's run outputs, so
         # this is the clean baseline every new chronicle is diffed against
         before = {p.name for p in chronicle_dir.glob("*.md")} \
@@ -816,11 +1012,16 @@ def run_week_proposal(name: str, d: Path, log) -> dict:
         log("state copied into engine home (previous engine state kept as "
             "state.yaml.bak)")
         log("running src/tick.py --live (scheduler, proposals, dice, chronicle)")
+        n_factions = len(base_doc.get("factions") or [])
+        timeout_s = _effective_week_timeout(
+            factions=n_factions or WEEK_FACTIONS_DEFAULT)
+        obs = _TickStreamObserver(log)
         # STUDIO_ENGINE_HOME_HELD: this parent holds the home's cross-process
         # lock for the whole section; the child re-taking it would deadlock
         rc, lines = run_py(AGENTIC_SIMULATOR, "src/tick.py",
-                           "--live", timeout=WEEK_TIMEOUT, on_line=log,
+                           "--live", timeout=timeout_s, on_line=obs,
                            env={STUDIO_ENGINE_HOME_HELD: "1"})
+        obs.absorb(lines)
         if rc != 0:
             for ln in lines[-10:]:  # make sure the tail shows the failure
                 log(ln)
@@ -832,7 +1033,11 @@ def run_week_proposal(name: str, d: Path, log) -> dict:
             new_state_text = engine_state.read_text(encoding="utf-8")
         except OSError as e:
             raise RuntimeError(f"the engine wrote no state: {e}")
-        after_doc = yaml.safe_load(new_state_text) or {}
+        try:
+            after_doc = yaml.safe_load(new_state_text) or {}
+        except yaml.YAMLError as e:
+            raise RuntimeError(
+                f"the engine's state is not valid YAML — no proposal staged: {e}")
         if not isinstance(after_doc, dict):
             raise RuntimeError("the engine's state does not parse as a "
                                "mapping — no proposal staged")
@@ -853,15 +1058,8 @@ def run_week_proposal(name: str, d: Path, log) -> dict:
             raise RuntimeError("the engine wrote no chronicle — no proposal "
                                "staged (a run with no chronicle cannot be "
                                "reviewed)")
-        n_factions = len(base_doc.get("factions") or [])
-        proposal_failed = [ln for ln in lines
-                           if "HOLDS (proposal failed" in ln]
-        scheduler_held = {m.group(1) for ln in lines
-                          if (m := _HOLDS_RE.match(ln))
-                          and "proposal failed" not in ln}
-        if n_factions and proposal_failed \
-                and (len(proposal_failed) + len(scheduler_held)) >= n_factions:
-            tail = " | ".join(proposal_failed[-3:])
+        if obs.all_failed_or_held(n_factions):
+            tail = " | ".join(obs.proposal_failed_lines[-3:])
             raise RuntimeError(
                 "every faction call failed or held — reporting generation "
                 f"failure rather than staging an empty week ({tail})")
@@ -879,7 +1077,7 @@ def run_week_proposal(name: str, d: Path, log) -> dict:
 
         # the engine's RNG seed for the proposed week (replay identity; the
         # LLM responses themselves are nondeterministic and are NOT replayed)
-        usage = usage_from_lines(lines)
+        usage = {"calls": obs.calls, "tokens": obs.tokens}
         run_record = {
             **run_record_identity("agentic-simulator/src/tick.py --live"),
             "seed": ((after_doc.get("meta") or {}).get("rng_seeds") or {})
@@ -912,7 +1110,7 @@ def run_week_proposal(name: str, d: Path, log) -> dict:
         log(f"proposed week {proposed_week} staged ({pid}) — nothing in the "
             "campaign has changed; review it, then accept or discard")
 
-        held = {m.group(1) for ln in lines if (m := _HOLDS_RE.match(ln))}
+        held = set(obs.all_held)
         for fn in new_files:
             held |= held_from_chronicle(chronicle_dir / fn)
         diff = proposals.diff_states(base_doc, after_doc, entries)
@@ -941,37 +1139,47 @@ def run_forecast(name: str, d: Path, n_weeks: int, log) -> dict:
             raise RuntimeError(
                 f"meta.clock.week is {base_week!r}, not an integer — fix "
                 "simulation/state.yaml before running a forecast")
-        copy_state_in(name)
+        copy_state_in(name, flag_campaign=name)
+        log(f"forecast flagged ({WEEK_FLAG_NAME}) — a boot after a crash "
+            "restores the engine home from its backup")
         log("state copied into engine home (previous engine state kept as "
             "state.yaml.bak)")
         chronicle_dir = engine_chronicle_dir()
         prev_doc = base_doc
         weeks_out = []
         usage = {"calls": 0, "tokens": 0}  # summed over the tick subprocesses
+        n_factions = len(base_doc.get("factions") or [])
+        timeout_s = _effective_week_timeout(
+            factions=n_factions or WEEK_FACTIONS_DEFAULT)
         for i in range(1, n_weeks + 1):
             before = {p.name for p in chronicle_dir.glob("*.md")} \
                 if chronicle_dir.is_dir() else set()
             log(f"projecting week {base_week + i} "
                 f"(tick {i}/{n_weeks} on scratch data)")
+            obs = _TickStreamObserver(log)
             rc, lines = run_py(AGENTIC_SIMULATOR,
                                "src/tick.py", "--live",
-                               timeout=WEEK_TIMEOUT, on_line=log,
+                               timeout=timeout_s, on_line=obs,
                                env={STUDIO_ENGINE_HOME_HELD: "1"})
+            obs.absorb(lines)
             if rc != 0:
                 for ln in lines[-10:]:
                     log(ln)
                 raise RuntimeError(
                     "forecast week %d failed rc=%s: %s"
                     % (base_week + i, rc, tail_detail(lines, 10)))
-            tick_usage = usage_from_lines(lines)  # each tick metered its own
-            usage["calls"] += tick_usage["calls"]
-            usage["tokens"] += tick_usage["tokens"]
+            usage["calls"] += obs.calls
+            usage["tokens"] += obs.tokens
             try:
                 after_text = engine_state_path().read_text(
                     encoding="utf-8")
             except OSError as e:
                 raise RuntimeError(f"the engine wrote no state: {e}")
-            after_doc = yaml.safe_load(after_text) or {}
+            try:
+                after_doc = yaml.safe_load(after_text) or {}
+            except yaml.YAMLError as e:
+                raise RuntimeError(
+                    f"the engine's state is not valid YAML — forecast aborted: {e}")
             if not isinstance(after_doc, dict):
                 raise RuntimeError(
                     "the engine's state does not parse as a mapping — "
@@ -989,15 +1197,7 @@ def run_forecast(name: str, d: Path, n_weeks: int, log) -> dict:
                 raise RuntimeError(
                     f"the engine wrote no chronicle for week {week} — "
                     "forecast aborted")
-            n_factions = len(base_doc.get("factions") or [])
-            proposal_failed = [ln for ln in lines
-                               if "HOLDS (proposal failed" in ln]
-            scheduler_held = {m.group(1) for ln in lines
-                              if (m := _HOLDS_RE.match(ln))
-                              and "proposal failed" not in ln}
-            if n_factions and proposal_failed \
-                    and (len(proposal_failed) + len(scheduler_held)) \
-                    >= n_factions:
+            if obs.all_failed_or_held(n_factions):
                 raise RuntimeError(
                     "every faction call failed in projected week "
                     f"{week} — the projection is not a forecast, it is "

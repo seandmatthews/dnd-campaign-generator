@@ -1,6 +1,6 @@
 # 78 — Fix canon/spine/jobs/engines locking races, Windows encoding, and subprocess lifecycle
 
-**Status:** proposed
+**Status:** completed (2026-12-02)
 **Priority:** P1 — `canon._git()` crashes on Windows UTF-8 output; `canon.snapshot()` runs outside locks; `ENGINE_LOCK` deadlocks on unlock error; `.bak` crash window corrupts `state.yaml`; jobs/engines race and leak orphans
 **Area:** `studio/canon.py`, `studio/spine.py`, `studio/jobs.py`, `studio/engines.py`, `studio/job_history.py`, `studio/routers/common.py`, `studio/routers/table.py`, `studio/routers/maps.py`, `studio/routers/campaigns.py`, `studio/routers/simulation.py`, `studio/server.py`
 **Found by:** adversarial review 2026-12-02
@@ -37,8 +37,26 @@
 
 ## Acceptance criteria
 
-- [ ] `canon._git()` handles non-cp1252 UTF-8 output without raising, passes `LC_ALL=C`, and runs `_ensure_repo()` inside `_SNAPSHOT_LOCK` — pinned by `studio/tests/test_snapshot_policy.py::test_canon_utf8_locale_and_init_locking`
-- [ ] `CampaignLock` recovers cross-process file locking after a transient `open()` `OSError` — pinned by `studio/tests/test_lock_flag_hygiene.py::test_campaign_lock_transient_open_error_not_sticky`
-- [ ] `jobs.py` canonicalizes campaign queues, keeps `self.current` clean when `release()` raises, prevents cancel/error overwrite, and sorts GC by `_finish_seq`; `job_history.estimate()` creates no directories on read — pinned by `studio/tests/test_job_queue.py::test_queue_canonicalization_release_error_and_gc`
-- [ ] `engine_lock_logged()` releases `ENGINE_LOCK` even when `release_file_lock()` raises; `.bak` is written atomically before `.week-run-flag`; watchdog never marks an exited `rc=0` process timed out — pinned by `studio/tests/test_lock_flag_hygiene.py::test_engine_lock_deadlock_bak_order_and_watchdog`
-- [ ] `table.py`, `common.ensure_entities_migrated`, `maps.ensure_site_slugs`, and `campaigns.create_campaign` snapshot inside the campaign lock — pinned by `studio/tests/test_lock_flag_hygiene.py::test_snapshots_run_inside_campaign_lock`
+- [x] `canon._git()` handles non-cp1252 UTF-8 output without raising, passes `LC_ALL=C`, and runs `_ensure_repo()` inside `_SNAPSHOT_LOCK` — pinned by `studio/tests/test_snapshot_policy.py::test_canon_utf8_locale_and_init_locking`
+- [x] `CampaignLock` recovers cross-process file locking after a transient `open()` `OSError` — pinned by `studio/tests/test_lock_flag_hygiene.py::test_campaign_lock_transient_open_error_not_sticky`
+- [x] `jobs.py` canonicalizes campaign queues, keeps `self.current` clean when `release()` raises, prevents cancel/error overwrite, and sorts GC by `_finish_seq`; `job_history.estimate()` creates no directories on read — pinned by `studio/tests/test_job_queue.py::test_queue_canonicalization_release_error_and_gc`
+- [x] `engine_lock_logged()` releases `ENGINE_LOCK` even when `release_file_lock()` raises; `.bak` is written atomically before `.week-run-flag`; watchdog never marks an exited `rc=0` process timed out — pinned by `studio/tests/test_lock_flag_hygiene.py::test_engine_lock_deadlock_bak_order_and_watchdog`
+- [x] `table.py`, `common.ensure_entities_migrated`, `maps.ensure_site_slugs`, and `campaigns.create_campaign` snapshot inside the campaign lock — pinned by `studio/tests/test_lock_flag_hygiene.py::test_snapshots_run_inside_campaign_lock`
+
+## Implementation notes (2026-12-02)
+
+- `studio/canon.py` + callers (`routers/table.py`, `routers/common.py`, `routers/maps.py`, `routers/campaigns.py`):
+  - Passed `encoding="utf-8", errors="replace"` and `LC_ALL=C` in `_git()`.
+  - Moved `_ensure_repo()` (with identity verification on pre-existing `.git` repos too) inside `_SNAPSHOT_LOCK` plus a cross-process `.locks/.git-snapshot.lock` file lock.
+  - Moved `canon.snapshot()` inside the campaign lock in `_spawn_publisher()`, `ensure_entities_migrated()`, `ensure_site_slugs()`, and `create_campaign()`.
+- `studio/spine.py`:
+  - Retried transient `open()` `OSError` in `CampaignLock._acquire_file()` and degraded for that acquisition only without setting sticky `_no_file_lock = True`.
+- `studio/jobs.py`, `studio/routers/common.py`, `studio/job_history.py`:
+  - Canonicalized campaign names in `submit()`, `submit_queued()`, `_queue()`, `running_jobs()`, `queue_snapshot()`, `last_finished()`, and `submit_campaign_job()`.
+  - Unified lock order (`_LOCK -> q.mu`) across `cancel()`, `_drain()`, and `queue_snapshot()`, making cancel vs pre-run error atomic, wrapping `release()` / `self.current = None` in nested `try/finally`, sorting GC by `_finish_seq`, and measuring `take_turn()` wall time via `time.monotonic()`.
+  - Made `job_history._load()` read-only (no directory creation on reads) and rejected non-finite/negative durations in `record()` and `_scaled_seconds()`.
+- `studio/engines.py`, `studio/routers/simulation.py`, `studio/server.py`:
+  - Made `_HolderTrackingLock` atomic via a single `threading.Condition`, nested `try/finally` in `engine_lock_logged()`, locked `restore_interrupted_week()` with `ENGINE_LOCK` + cross-process home lock, and wrote `state.yaml.bak` atomically (`mkstemp` in `copy_file_atomic()`) before atomically writing `.week-run-flag`.
+  - Synchronized `_run()` watchdog against exit (`exited` + `proc.poll()`), bounded `taskkill` with `timeout=15`, closed `proc.stdout` in `finally`, tracked active child processes, and added a `server.py` lifespan shutdown hook to cancel queued jobs and terminate live subprocesses.
+  - Added call-time `engine_home()`, `chronicle_home()`, and `week_timeout_s(factions=...)`; added `_TickStreamObserver` for streaming `HOLDS` / deduplicated `proposal_failed` / LLM meter; ranked `chronicle_meta()` by `(week, rerun_suffix, mtime, name)`; caught `yaml.YAMLError`; skipped `.cmd`/`.bat` shims in `node_executable()`; added UTF-8 decoding in `fmg_checkout_version()`.
+- Verified with 103 passed tests across `test_snapshot_policy.py`, `test_lock_flag_hygiene.py`, `test_job_queue.py`, `test_run_timeouts.py`, `test_data_root.py`, `test_week_staging.py`, and `test_forecast.py`.

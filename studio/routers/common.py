@@ -111,19 +111,20 @@ def ensure_entities_migrated(name: str):
             return None
     except spine.CampaignNotFound:
         return None
+    name = spine.canonical_name(name)
     lock = spine.campaign_lock(name)
     if not lock.acquire(blocking=False):
         return None
     try:
         written = spine.migrate_entities_yaml_to_pages(name)
+        if written is not None:
+            canon.snapshot(
+                name, f"campaign/{name}: migrate entities.yaml to {written} "
+                      "entity pages")
     except (spine.CampaignError, OSError):
         return None
     finally:
         lock.release()
-    if written is not None:
-        canon.snapshot(
-            name, f"campaign/{name}: migrate entities.yaml to {written} "
-                  "entity pages")
     return written
 
 
@@ -165,6 +166,7 @@ def submit_campaign_job(kind: str, name: str, job, take_lock: bool = True):
     decision, ticket 15). The queue still serializes the lane, so a
     second design waits its turn (visible, cancellable) instead of
     running twice at once."""
+    name = spine.canonical_name(name)
     lock = spine.campaign_lock(name)
 
     def before_run(log, entry):
