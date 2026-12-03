@@ -335,8 +335,11 @@ def reveal(name: str, fact_id: str, week: int | None = None) -> dict:
     tier 2): caller holds the campaign lock; this writes one file via the
     spine's atomic writer and the route git-snapshots."""
     doc = knowledge.load(name)
+    facts = doc.get("facts", [])
+    if not any(isinstance(f, dict) and f.get("id") == fact_id for f in facts):
+        raise knowledge.KnowledgeNotFound(f"no such fact: {fact_id}")
     store = disclosure_after_image(
-        load_disclosure(name), doc.get("facts", []),
+        load_disclosure(name), facts,
         [{"fact_id": fact_id, "week": week}])
     _save_disclosure(name, store)
     return store

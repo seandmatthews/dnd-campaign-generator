@@ -712,3 +712,231 @@ def test_session_detail_blocks_path_traversal(client, tmp_spine_root, tmp_path):
     r = client.get(f"/api/campaign/testvale/sessions/{sid}")
     assert r.status_code == 200
     assert r.json()["notes"][0]["text"] is None
+
+
+def test_prepare_rechecks_knowledge_revisions_and_revalidates(
+        client, tmp_spine_root, monkeypatch):
+    """Ticket 80:
+    1. prepare() raises 409 (SessionConflict) if simulation/knowledge.yaml or
+       simulation/party-knowledge.yaml changed between Lock 1 and Lock 2.
+    2. prepare() re-runs validate_draft() before staging so hand-cleared
+       validation: [] cannot bypass confirmation/roster/evidence gates.
+    3. prepare() checks publication.ensure_publishable() and carries forward
+       week and source_file when superseding a fact.
+    """
+    import engines
+    import publication
+
+    s = _mk_session(client)
+    sid = s["session_id"]
+
+    # 1a. Hand-edited validation: [] on an unconfirmed resource_change must be
+    # caught by re-running validate_draft() inside prepare().
+    unconfirmed = _wardens_resource_sug(confirm=False)
+    draft_bad = _manual_draft(client, tmp_spine_root, sid, [unconfirmed])
+    bad_id = draft_bad["suggestions"][0]["id"]
+    draft_path = (tmp_spine_root / "testvale" / "sessions" / sid / "drafts"
+                  / f"{draft_bad['draft_id']}.yaml")
+    raw_draft = yaml.safe_load(draft_path.read_text(encoding="utf-8"))
+    raw_draft["suggestions"][0]["validation"] = []
+    draft_path.write_text(yaml.safe_dump(raw_draft, sort_keys=False),
+                          encoding="utf-8")
+    r_bad = _prepare(client, sid, draft_bad["draft_id"], [bad_id])
+    assert r_bad.status_code == 422, r_bad.text
+    assert "CONFIRM" in r_bad.json()["error"]
+
+    # 1b. Concurrent change to simulation/knowledge.yaml between Lock 1 & Lock 2
+    draft_ok = _manual_draft(client, tmp_spine_root, sid,
+                             [_wardens_resource_sug()])
+    ok_id = draft_ok["suggestions"][0]["id"]
+    real_run_py = engines.run_py
+    raced = {"kb": False, "pk": False}
+
+    def race_kb(*a, **kw):
+        if not raced["kb"]:
+            raced["kb"] = True
+            knowledge.upsert("testvale", text="Raced fact.",
+                             visibility="dm_only")
+        return real_run_py(*a, **kw)
+
+    monkeypatch.setattr(engines, "run_py", race_kb)
+    r_kb = _prepare(client, sid, draft_ok["draft_id"], [ok_id])
+    assert r_kb.status_code == 409, r_kb.text
+    assert "knowledge.yaml" in r_kb.json()["error"]
+    assert proposals.find_pending("testvale") is None
+
+    # 1c. Concurrent change to simulation/party-knowledge.yaml between locks
+    fact = _public_fact(tmp_spine_root)
+
+    def race_pk(*a, **kw):
+        if not raced["pk"]:
+            raced["pk"] = True
+            import briefing
+            briefing.reveal("testvale", fact["id"], week=2)
+        return real_run_py(*a, **kw)
+
+    monkeypatch.setattr(engines, "run_py", race_pk)
+    r_pk = _prepare(client, sid, draft_ok["draft_id"], [ok_id])
+    assert r_pk.status_code == 409, r_pk.text
+    assert "party-knowledge.yaml" in r_pk.json()["error"]
+    assert proposals.find_pending("testvale") is None
+    monkeypatch.setattr(engines, "run_py", real_run_py)
+
+    # 2. ensure_publishable conflict raises 409 in prepare()
+    real_ep = publication.ensure_publishable
+
+    def blocked_publishable(_name):
+        raise publication.PublicationConflictError(
+            "unresolved staged transaction blocks publish")
+
+    monkeypatch.setattr(publication, "ensure_publishable", blocked_publishable)
+    r_pub = _prepare(client, sid, draft_ok["draft_id"], [ok_id])
+    assert r_pub.status_code == 409, r_pub.text
+    assert "unresolved staged transaction" in r_pub.json()["error"]
+    monkeypatch.setattr(publication, "ensure_publishable", real_ep)
+
+    # 3. superseding a fact via prepare() preserves week & source_file and
+    # revokes any active party disclosure of the retired fact on accept
+    sourced = knowledge.upsert(
+        "testvale",
+        text="The Vane toll house stands on the north bank.",
+        visibility="public",
+        source_file="lore/entities/The Vane.md",
+        week=2,
+    )
+    import briefing
+    briefing.reveal("testvale", sourced["id"], week=2)
+    draft_sup = _manual_draft(client, tmp_spine_root, sid, [{
+        "kind": "knowledge_fact",
+        "text": "The Vane toll house burned on the north bank.",
+        "visibility": "public",
+        "supersedes_fact_id": sourced["id"],
+        "confirmed": {"knowledge_visibility": True},
+        "evidence": [{"notes_path": "notes/0001.md", "line_start": 1,
+                      "line_end": 1, "quote": "burned the toll treasury"}],
+    }])
+    r_sup = _prepare(client, sid, draft_sup["draft_id"],
+                     [draft_sup["suggestions"][0]["id"]])
+    assert r_sup.status_code == 200, r_sup.text
+    pid = r_sup.json()["proposal_id"]
+    r_acc = client.post(f"{C}/simulation/proposal/{pid}/accept")
+    assert r_acc.status_code == 200, r_acc.text
+    kdoc = knowledge.load("testvale")
+    replacement = next(
+        f for f in kdoc["facts"]
+        if f.get("text") == "The Vane toll house burned on the north bank.")
+    assert replacement.get("week") == 2
+    assert replacement.get("source_file") == "lore/entities/The Vane.md"
+    disc = briefing.load_disclosure("testvale")
+    assert all(r.get("fact_id") != sourced["id"] for r in disc["revealed"])
+
+
+def test_draft_sanitization_cap_and_session_order(client, tmp_spine_root):
+    """Ticket 80:
+    1. save_draft() and add_suggestions() strip server-owned fields
+       (status/proposal/accepted), validate IDs against _ID_RE, reject
+       duplicates, and enforce SUGGESTIONS_MAX.
+    2. list_sessions() orders newest `created` timestamp first.
+    3. Unknown session/draft ids return 404 on write routes while invalid
+       ids return 422 (including post_extract).
+    """
+    s1 = _mk_session(client, title="Older session")
+    sid1 = s1["session_id"]
+
+    # Forged server-owned fields are stripped on draft creation
+    r_create = client.post(f"{C}/sessions/{sid1}/drafts", json={
+        "suggestions": [{
+            "kind": "history_event",
+            "actor": "wardens",
+            "text": "Forged accepted card.",
+            "status": "accepted",
+            "proposal": "prop-forged",
+            "accepted": "2026-01-01T00:00:00+00:00",
+        }],
+    })
+    assert r_create.status_code == 201, r_create.text
+    d1 = r_create.json()
+    card = d1["suggestions"][0]
+    assert card["status"] == "open"
+    assert "proposal" not in card and "accepted" not in card
+
+    # Forged server-owned fields are stripped on add_suggestions too
+    r_add = client.post(
+        f"{C}/sessions/{sid1}/drafts/{d1['draft_id']}/suggestions",
+        json={"suggestions": [{
+            "kind": "history_event",
+            "actor": "wardens",
+            "text": "Appended forged card.",
+            "status": "prepared",
+            "proposal": "prop-fake",
+            "accepted": "2026-01-01T00:00:00+00:00",
+        }]})
+    assert r_add.status_code == 201, r_add.text
+    card2 = r_add.json()["suggestions"][1]
+    assert card2["status"] == "open"
+    assert "proposal" not in card2 and "accepted" not in card2
+
+    # Invalid suggestion IDs and duplicate IDs are refused
+    r_bad_id = client.post(
+        f"{C}/sessions/{sid1}/drafts/{d1['draft_id']}/suggestions",
+        json={"suggestions": [{"id": "../evil", "kind": "history_event",
+                               "actor": "world", "text": "x"}]})
+    assert r_bad_id.status_code == 422, r_bad_id.text
+    r_wrong_prefix = client.post(
+        f"{C}/sessions/{sid1}/drafts/{d1['draft_id']}/suggestions",
+        json={"suggestions": [{"id": "session-12345678",
+                               "kind": "history_event",
+                               "actor": "world", "text": "x"}]})
+    assert r_wrong_prefix.status_code == 422, r_wrong_prefix.text
+    r_dupe = client.post(f"{C}/sessions/{sid1}/drafts", json={
+        "suggestions": [
+            {"id": "suggestion-11111111", "kind": "history_event",
+             "actor": "world", "text": "a"},
+            {"id": "suggestion-11111111", "kind": "history_event",
+             "actor": "world", "text": "b"},
+        ],
+    })
+    assert r_dupe.status_code == 422, r_dupe.text
+
+    # SUGGESTIONS_MAX cap is enforced on both save_draft and add_suggestions
+    too_many = [{"kind": "history_event", "actor": "world",
+                 "text": f"event {i}"}
+                for i in range(session_store.SUGGESTIONS_MAX + 1)]
+    r_cap = client.post(f"{C}/sessions/{sid1}/drafts",
+                        json={"suggestions": too_many})
+    assert r_cap.status_code == 422, r_cap.text
+    assert str(session_store.SUGGESTIONS_MAX) in r_cap.json()["error"]
+    r_cap_add = client.post(
+        f"{C}/sessions/{sid1}/drafts/{d1['draft_id']}/suggestions",
+        json={"suggestions": too_many})
+    assert r_cap_add.status_code == 422, r_cap_add.text
+
+    # list_sessions() sorts by created descending, not UUID name
+    s2 = _mk_session(client, title="Newer session")
+    sid2 = s2["session_id"]
+    for sid_val, ts in ((sid1, "2026-01-01T00:00:00+00:00"),
+                        (sid2, "2026-06-01T00:00:00+00:00")):
+        p = tmp_spine_root / "testvale" / "sessions" / sid_val / "session.yaml"
+        doc = yaml.safe_load(p.read_text(encoding="utf-8"))
+        doc["created"] = ts
+        p.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    listed = client.get(f"{C}/sessions").json()["sessions"]
+    assert [row["session_id"] for row in listed[:2]] == [sid2, sid1]
+
+    # Unknown valid IDs -> 404 on write routes; invalid IDs -> 422
+    assert client.post(
+        f"{C}/sessions/session-deadbeef/notes",
+        json={"notes": "x", "expected_revision": 1}).status_code == 404
+    assert client.put(
+        f"{C}/sessions/{sid1}/drafts/draft-deadbeef",
+        json={"suggestions": [], "expected_revision": 1}).status_code == 404
+    assert client.post(
+        f"{C}/sessions/session-deadbeef/drafts",
+        json={"suggestions": []}).status_code == 404
+    assert client.post(
+        f"{C}/sessions/session-deadbeef/extract",
+        json={"confirm": True}).status_code == 404
+    assert client.post(
+        f"{C}/sessions/not-a-valid-id/extract",
+        json={"confirm": True}).status_code == 422
+    assert client.get(f"{C}/sessions/not-a-valid-id").status_code == 422

@@ -295,6 +295,12 @@ async def proposal_flow_error(request: Request,
     return JSONResponse({"error": exc.detail}, status_code=exc.status)
 
 
+@app.exception_handler(sessions.SessionNotFound)
+async def session_not_found_error(request: Request, exc):
+    """Unknown session or draft id."""
+    return JSONResponse({"error": str(exc)}, status_code=404)
+
+
 @app.exception_handler(sessions.SessionConflict)
 async def session_conflict_error(request: Request, exc):
     """Stale editor / racing writer / a pending proposal in the way."""
@@ -304,7 +310,7 @@ async def session_conflict_error(request: Request, exc):
 @app.exception_handler(sessions.SessionError)
 async def session_error(request: Request, exc):
     """A session-store input problem (unresolved suggestion, refused
-    batch, missing record)."""
+    batch, invalid id)."""
     return JSONResponse({"error": str(exc)}, status_code=422)
 
 

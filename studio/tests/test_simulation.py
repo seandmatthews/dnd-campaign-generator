@@ -243,7 +243,7 @@ def test_why_passthrough_and_engine_failure_502(client, spine_root, monkeypatch,
     assert r.status_code == 404
 
 
-def test_create_state_long_city_name_matches_place_id(client, spine_root):
+def test_create_state_long_city_name_matches_place_id(client, tmp_spine_root):
     """Ticket 79: post_create_state with a >80-char city name derives IDs via
     spine.place_id() (80-char cap), matching spine.state_places() and
     faction.place references."""

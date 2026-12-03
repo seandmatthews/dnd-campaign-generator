@@ -352,3 +352,182 @@ def test_reveal_week_is_gated_like_a_fact_week(client, tmp_spine_root):
     disclosure = client.get("/api/campaign/testvale/disclosure").json()
     entry = next(x for x in disclosure["revealed"] if x["fact_id"] == fid)
     assert entry["revealed_week"] == 2
+
+
+def test_knowledge_upsert_supersede_and_reconcile_guards(
+        client, tmp_spine_root):
+    """Ticket 80:
+    1. Upserting an unknown id returns 404 instead of silently creating a fact.
+    2. Upserting or re-superseding a superseded fact returns 409.
+    3. Superseding preserves week and source_file when omitted.
+    4. Superseding or downgrading a revealed fact to dm_only revokes its stale
+       party disclosure atomically; editing a revealed public fact updates it.
+    5. post_reconcile tolerates earlier facts missing an 'id' key.
+    """
+    # 1. Unknown fact_id -> 404, no fact created
+    r_missing = _add(client, id="fact-deadbeef", text="Should not create.",
+                     visibility="public")
+    assert r_missing.status_code == 404, r_missing.text
+    assert client.get("/api/campaign/testvale/knowledge").json()["facts"] == []
+
+    # Record a sourced public fact with week and reveal it
+    r1 = _add(client, text="The Vane freezes in November.",
+              visibility="public",
+              source_file="lore/entities/The Vane.md",
+              week=3)
+    assert r1.status_code == 200, r1.text
+    f1 = r1.json()["fact"]
+    rv = client.post(f"/api/campaign/testvale/knowledge/{f1['id']}/reveal",
+                     json={"week": 3})
+    assert rv.status_code == 200, rv.text
+
+    # Editing a revealed public fact updates party-knowledge.yaml atomically
+    r_edit = _add(client, id=f1["id"],
+                  text="The Vane freezes in late November.",
+                  visibility="public")
+    assert r_edit.status_code == 200, r_edit.text
+    assert r_edit.json().get("disclosure_sync") == "updated"
+    handout = client.get("/api/campaign/testvale/disclosure/handout").text
+    assert "late November" in handout
+
+    # Downgrading a revealed fact to dm_only revokes its party disclosure
+    r_down = _add(client, id=f1["id"],
+                  text="Secret: the Vane freezes because of a ward.",
+                  visibility="dm_only")
+    assert r_down.status_code == 200, r_down.text
+    assert r_down.json().get("disclosure_sync") == "revoked"
+    handout_after = client.get(
+        "/api/campaign/testvale/disclosure/handout").text
+    assert "ward" not in handout_after
+    assert "November" not in handout_after
+
+    # Restore public + reveal, then supersede without week/source_file
+    r_pub = _add(client, id=f1["id"],
+                 text="The Vane freezes in December.", visibility="public")
+    assert r_pub.status_code == 200, r_pub.text
+    assert client.post(
+        f"/api/campaign/testvale/knowledge/{f1['id']}/reveal",
+        json={"week": 3}).status_code == 200
+    r_sup = client.post(
+        f"/api/campaign/testvale/knowledge/{f1['id']}/supersede",
+        json={"text": "The Vane freezes in mid-December.",
+              "visibility": "public"})
+    assert r_sup.status_code == 200, r_sup.text
+    assert r_sup.json().get("disclosure_sync") == "revoked"
+    f2 = r_sup.json()["fact"]
+    assert f2["week"] == 3
+    assert f2["source_file"] == "lore/entities/The Vane.md"
+    disc = client.get("/api/campaign/testvale/disclosure").json()
+    assert all(x["fact_id"] != f1["id"] for x in disc["revealed"])
+
+    # 2. Editing or re-superseding an already-superseded fact -> 409
+    r_edit_sup = _add(client, id=f1["id"], text="Mutated zombie.",
+                      visibility="public")
+    assert r_edit_sup.status_code == 409, r_edit_sup.text
+    r_resup = client.post(
+        f"/api/campaign/testvale/knowledge/{f1['id']}/supersede",
+        json={"text": "Second supersede.", "visibility": "public"})
+    assert r_resup.status_code == 409, r_resup.text
+
+    # 5. post_reconcile tolerates an earlier fact entry lacking 'id'
+    doc = knowledge.load("testvale")
+    doc["facts"].insert(0, {"text": "Hand-edited orphan without id",
+                            "visibility": "dm_only"})
+    knowledge._save("testvale", doc)
+    r_rec = client.post(
+        f"/api/campaign/testvale/knowledge/{f2['id']}/reconcile")
+    assert r_rec.status_code == 200, r_rec.text
+    assert r_rec.json()["fact"]["id"] == f2["id"]
+
+
+def test_knowledge_lock_and_publishable_gates(
+        client, tmp_spine_root, monkeypatch):
+    """Ticket 80:
+    1. post_knowledge and post_supersede call compile_state_section() while
+       still holding the campaign lock.
+    2. post_reconcile, post_reveal, and post_revoke call
+       ensure_publishable_409().
+    3. post_supersede and post_reveal return 404 for unknown fact_id.
+    """
+    import routers.knowledge as rk
+
+    # Record one sourced public fact first
+    r = _add(client, text="The quay bells ring at dusk.",
+             visibility="public", source_file="lore/entities/The Vane.md")
+    assert r.status_code == 200, r.text
+    fid = r.json()["fact"]["id"]
+
+    # 1. Verify compile_state_section() runs inside campaign_lock_nowait
+    lock_held = {"active": False}
+    compile_saw_lock = []
+    real_lock = rk.campaign_lock_nowait
+    real_compile = knowledge.compile_state_section
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def tracked_lock(*a, **kw):
+        with real_lock(*a, **kw):
+            lock_held["active"] = True
+            try:
+                yield
+            finally:
+                lock_held["active"] = False
+
+    def tracked_compile(*a, **kw):
+        compile_saw_lock.append(lock_held["active"])
+        return real_compile(*a, **kw)
+
+    monkeypatch.setattr(rk, "campaign_lock_nowait", tracked_lock)
+    monkeypatch.setattr(knowledge, "compile_state_section", tracked_compile)
+
+    r_rec = _add(client, text="Bells ring twice on fog days.",
+                 visibility="public")
+    assert r_rec.status_code == 200, r_rec.text
+    assert compile_saw_lock and all(compile_saw_lock)
+
+    compile_saw_lock.clear()
+    r_sup = client.post(
+        f"/api/campaign/testvale/knowledge/{r_rec.json()['fact']['id']}/supersede",
+        json={"text": "Bells ring thrice on fog days.", "visibility": "public"})
+    assert r_sup.status_code == 200, r_sup.text
+    assert compile_saw_lock and all(compile_saw_lock)
+
+    # 2. Mutating reconcile/reveal/revoke call ensure_publishable_409()
+    pub_calls = []
+    real_ep = rk.ensure_publishable_409
+
+    def tracked_ep(name):
+        pub_calls.append(name)
+        return real_ep(name)
+
+    monkeypatch.setattr(rk, "ensure_publishable_409", tracked_ep)
+    assert client.post(
+        f"/api/campaign/testvale/knowledge/{fid}/reconcile").status_code == 200
+    assert client.post(
+        f"/api/campaign/testvale/knowledge/{fid}/reveal",
+        json={"week": 2}).status_code == 200
+    assert client.post(
+        f"/api/campaign/testvale/knowledge/{fid}/revoke").status_code == 200
+    assert len(pub_calls) == 3
+
+    # Also verify a PublicationConflictError turns into 409 on those routes
+    def fail_ep(_name):
+        from fastapi import HTTPException
+        raise HTTPException(status_code=409, detail="publish blocked")
+
+    monkeypatch.setattr(rk, "ensure_publishable_409", fail_ep)
+    for path in (f"/api/campaign/testvale/knowledge/{fid}/reconcile",
+                 f"/api/campaign/testvale/knowledge/{fid}/reveal",
+                 f"/api/campaign/testvale/knowledge/{fid}/revoke"):
+        res = client.post(path)
+        assert res.status_code == 409, (path, res.status_code, res.text)
+    monkeypatch.setattr(rk, "ensure_publishable_409", real_ep)
+
+    # 3. Unknown fact_id on supersede and reveal returns 404
+    assert client.post(
+        "/api/campaign/testvale/knowledge/fact-missing/supersede",
+        json={"text": "x", "visibility": "public"}).status_code == 404
+    assert client.post(
+        "/api/campaign/testvale/knowledge/fact-missing/reveal",
+        json={"week": 2}).status_code == 404

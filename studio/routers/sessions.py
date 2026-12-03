@@ -3,8 +3,9 @@ consequences, bounded LLM extraction, and preparation of ONE selected
 batch as a `session_changes` proposal (accepted through the shared
 proposal endpoints — no second publication mechanism).
 
-Error mapping: sessions.SessionError -> 422, sessions.SessionConflict ->
-409 (stale editor / racing writer / pending proposal in the way).
+Error mapping: sessions.SessionNotFound -> 404, sessions.SessionError ->
+422, sessions.SessionConflict -> 409 (stale editor / racing writer /
+pending proposal in the way).
 """
 
 import logging
@@ -16,7 +17,6 @@ from pydantic import BaseModel, StrictBool
 from routers.common import (
     campaign_lock_nowait,
     require_campaign,
-    store_errors,
     strict_confirm,
     submit_campaign_job,
 )
@@ -91,10 +91,7 @@ def get_sessions(name: str):
 @router.get("/api/campaign/{name}/sessions/{session_id}")
 def get_session(name: str, session_id: str):
     require_campaign(name)
-    # API.md documents 404 for an unknown id; the global SessionError
-    # handler defaults to 422, so map it here like the extract sibling
-    with store_errors(not_found=(session_store.SessionError,)):
-        return session_store.session_detail(name, session_id)
+    return session_store.session_detail(name, session_id)
 
 
 @router.post("/api/campaign/{name}/sessions/{session_id}/notes",
@@ -164,9 +161,8 @@ def post_extract(name: str, session_id: str, body: ExtractBody):
     suggestions. Runs as a job; nothing is applied — the output is a DRAFT
     the DM reviews."""
     require_campaign(name)
-    with store_errors(not_found=(session_store.SessionError,)):
-        session_store.load(name, session_id)
-        notes_text, _ = session_store.read_notes(name, session_id)
+    session_store.load(name, session_id)
+    notes_text, _ = session_store.read_notes(name, session_id)
     if len(notes_text) > session_store.NOTES_MAX_CHARS:
         raise HTTPException(
             status_code=422,

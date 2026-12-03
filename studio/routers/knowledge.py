@@ -120,6 +120,11 @@ def post_knowledge(name: str, body: FactBody):
             snap = finalize_publication(
                 name, pub["transaction"],
                 f"campaign/{name}: record fact {fact['id']}")
+            compiled = len(knowledge.compile_state_section(name))
+    except knowledge.KnowledgeNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except knowledge.KnowledgeConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except knowledge.KnowledgeError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except publication.RevisionConflict as e:
@@ -132,8 +137,11 @@ def post_knowledge(name: str, body: FactBody):
     except publication.PublicationError as e:
         # mid-flight failure: the staged transaction is kept for recovery
         raise publication_500("knowledge write", e)
-    return {"fact": fact, "compiled": len(knowledge.compile_state_section(name)),
-            "transaction": pub.get("transaction"), "snapshot": snap}
+    out = {"fact": fact, "compiled": compiled,
+           "transaction": pub.get("transaction"), "snapshot": snap}
+    if pub.get("disclosure_sync"):
+        out["disclosure_sync"] = pub["disclosure_sync"]
+    return out
 
 
 @router.post("/api/campaign/{name}/knowledge/{fact_id}/supersede")
@@ -152,6 +160,11 @@ def post_supersede(name: str, fact_id: str, body: SupersedeBody):
             snap = finalize_publication(
                 name, pub["transaction"],
                 f"campaign/{name}: supersede fact {fact_id}")
+            compiled = len(knowledge.compile_state_section(name))
+    except knowledge.KnowledgeNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except knowledge.KnowledgeConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except knowledge.KnowledgeError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except publication.RevisionConflict as e:
@@ -164,9 +177,12 @@ def post_supersede(name: str, fact_id: str, body: SupersedeBody):
     except publication.PublicationError as e:
         # mid-flight failure: the staged transaction is kept for recovery
         raise publication_500("supersede", e)
-    return {"fact": new, "superseded": fact_id,
-            "compiled": len(knowledge.compile_state_section(name)),
-            "transaction": pub.get("transaction"), "snapshot": snap}
+    out = {"fact": new, "superseded": fact_id,
+           "compiled": compiled,
+           "transaction": pub.get("transaction"), "snapshot": snap}
+    if pub.get("disclosure_sync"):
+        out["disclosure_sync"] = pub["disclosure_sync"]
+    return out
 
 
 @router.post("/api/campaign/{name}/knowledge/{fact_id}/reconcile")
@@ -176,20 +192,24 @@ def post_reconcile(name: str, fact_id: str):
     unchanged — staleness clears, nothing else moves."""
     require_campaign(name)
     with campaign_lock_nowait(name, "reconciling the fact"), \
-            store_errors(knowledge.KnowledgeError):
+            store_errors(knowledge.KnowledgeError,
+                         not_found=(knowledge.KnowledgeNotFound,)):
+        ensure_publishable_409(name)
         doc = knowledge.load(name)
-        fact = next((f for f in doc["facts"] if f.get("id") == fact_id), None)
+        fact = next((f for f in doc["facts"]
+                     if isinstance(f, dict) and f.get("id") == fact_id), None)
         if fact is None:
             raise HTTPException(status_code=404,
                                 detail=f"no such fact: {fact_id}")
         if not fact.get("source_file"):
             raise HTTPException(status_code=422,
                                 detail="this fact has no source file")
-        knowledge.reconcile(name, fact_id)
+        reconciled = knowledge.reconcile(name, fact_id)
         snap = canon.snapshot_result(
             name, f"campaign/{name}: reconcile fact {fact_id}")
-        updated = next(f for f in knowledge.load(name)["facts"]
-                       if f["id"] == fact_id)
+        updated = next((f for f in knowledge.load(name)["facts"]
+                        if isinstance(f, dict) and f.get("id") == fact_id),
+                       reconciled)
         return {"fact": updated, "snapshot": snap}
 
 
@@ -252,7 +272,9 @@ def post_reveal(name: str, fact_id: str, body: RevealBody | None = None):
     that makes public-in-world knowledge party knowledge."""
     require_campaign(name)
     with campaign_lock_nowait(name, "revealing the fact"), \
-            store_errors(ValueError):
+            store_errors(ValueError,
+                         not_found=(knowledge.KnowledgeNotFound,)):
+        ensure_publishable_409(name)
         briefing.reveal(name, fact_id, week=body.week if body else None)
         snap = canon.snapshot_result(
             name, f"campaign/{name}: reveal fact {fact_id}")
@@ -264,6 +286,7 @@ def post_revoke(name: str, fact_id: str):
     """Undo a reveal (not yet at the table)."""
     require_campaign(name)
     with campaign_lock_nowait(name, "revoking the reveal"):
+        ensure_publishable_409(name)
         briefing.revoke(name, fact_id)
         snap = canon.snapshot_result(
             name, f"campaign/{name}: revoke fact {fact_id}")

@@ -76,6 +76,10 @@ class SessionError(Exception):
     """Session-store problem that maps to a 4xx response."""
 
 
+class SessionNotFound(SessionError):
+    """Unknown session or draft id — maps to 404."""
+
+
 class SessionConflict(SessionError):
     """Stale editor / racing writer — maps to 409."""
 
@@ -96,9 +100,12 @@ def new_suggestion_id() -> str:
 
 
 def _check_id(value: str, what: str) -> str:
-    if not _ID_RE.fullmatch(str(value or "")):
+    raw = str(value or "")
+    if not _ID_RE.fullmatch(raw) or (
+            what in ("session", "draft", "suggestion")
+            and not raw.startswith(f"{what}-")):
         raise SessionError(f"invalid {what} id: {value!r}")
-    return value
+    return raw
 
 
 def _session_dir(name: str, session_id: str) -> Path:
@@ -252,7 +259,7 @@ def _save_notes_revision(sdir: Path, doc: dict, notes: str) -> dict:
 def load(name: str, session_id: str) -> dict:
     doc = spine.read_yaml_dict(_session_dir(name, session_id) / "session.yaml")
     if not doc:
-        raise SessionError(f"no such session: {session_id}")
+        raise SessionNotFound(f"no such session: {session_id}")
     return doc
 
 
@@ -261,7 +268,7 @@ def list_sessions(name: str) -> list:
     if not root.is_dir():
         return []
     out = []
-    for sdir in sorted(root.iterdir(), reverse=True):
+    for sdir in root.iterdir():
         if not sdir.is_dir():
             continue
         doc = spine.read_yaml_dict(sdir / "session.yaml")
@@ -276,6 +283,9 @@ def list_sessions(name: str) -> list:
             "drafts": doc.get("drafts") or [],
             "decisions": doc.get("decisions") or [],
         })
+    out.sort(key=lambda item: (str(item.get("created") or ""),
+                               str(item.get("session_id") or "")),
+             reverse=True)
     return out
 
 
@@ -353,6 +363,34 @@ def _draft_path(name: str, session_id: str, draft_id: str) -> Path:
     return _session_dir(name, session_id) / "drafts" / f"{draft_id}.yaml"
 
 
+def _sanitize_new_suggestion(raw, taken: set, *, duplicate_msg: str) -> dict:
+    """Validate and strip server-owned fields from a newly created or
+    appended suggestion. Client-supplied ids must match _ID_RE (with the
+    suggestion- prefix) and must not collide with any id already in the
+    draft."""
+    if not isinstance(raw, dict):
+        raise SessionError("a suggestion is not a mapping")
+    s = copy.deepcopy(raw)
+    sid_ = s.get("id")
+    if sid_ not in (None, ""):
+        sid_ = _check_id(sid_, "suggestion")
+        if sid_ in taken:
+            raise SessionError(duplicate_msg.format(sid=sid_))
+        s["id"] = sid_
+    else:
+        sid_ = new_suggestion_id()
+        while sid_ in taken:
+            sid_ = new_suggestion_id()
+        s["id"] = sid_
+    taken.add(sid_)
+    s.setdefault("selected", False)
+    # status/proposal/accepted are strictly server-owned
+    s["status"] = "open"
+    s.pop("proposal", None)
+    s.pop("accepted", None)
+    return s
+
+
 def save_draft(name: str, session_id: str, *, origin: str,
                suggestions: list, notes_revision: str | None = None,
                run_record: dict | None = None,
@@ -372,6 +410,11 @@ def save_draft(name: str, session_id: str, *, origin: str,
         raise SessionError(
             f"{notes_rel!r} is not a recorded notes revision of this "
             "session")
+    items = list(suggestions or [])
+    if len(items) > SUGGESTIONS_MAX:
+        raise SessionError(
+            f"a draft can hold at most {SUGGESTIONS_MAX} suggestions "
+            f"(got {len(items)})")
     draft = {
         "schema_version": SCHEMA_VERSION,
         "session_id": doc["session_id"],
@@ -384,12 +427,12 @@ def save_draft(name: str, session_id: str, *, origin: str,
         "base_revisions": base_revisions or {},
         "suggestions": [],
     }
-    for s in suggestions or []:
-        s = dict(s)
-        s["id"] = s.get("id") or new_suggestion_id()
-        s.setdefault("selected", False)
-        s.setdefault("status", "open")
-        draft["suggestions"].append(s)
+    taken: set[str] = set()
+    for s in items:
+        draft["suggestions"].append(
+            _sanitize_new_suggestion(
+                s, taken,
+                duplicate_msg="duplicate suggestion id in draft: {sid!r}"))
     validate_draft(name, draft)
     path = _draft_path(name, session_id, draft["draft_id"])
     _save_yaml(path, draft)
@@ -400,9 +443,11 @@ def save_draft(name: str, session_id: str, *, origin: str,
 
 
 def load_draft(name: str, session_id: str, draft_id: str) -> dict:
+    # validate session existence too so unknown session -> SessionNotFound
+    load(name, session_id)
     draft = spine.read_yaml_dict(_draft_path(name, session_id, draft_id))
     if not draft:
-        raise SessionError(f"no such draft: {draft_id}")
+        raise SessionNotFound(f"no such draft: {draft_id}")
     return draft
 
 
@@ -421,14 +466,24 @@ def update_draft(name: str, session_id: str, draft_id: str, *, suggestions: list
             "this draft changed since you opened it (another editor or an "
             "extraction finished?) — reload and reapply your edits; nothing "
             "was written")
+    items = list(suggestions or [])
+    if len(items) > SUGGESTIONS_MAX:
+        raise SessionError(
+            f"a draft can hold at most {SUGGESTIONS_MAX} suggestions "
+            f"(got {len(items)})")
     by_id = {s.get("id"): s for s in draft.get("suggestions") or []}
     taken = set(by_id)
+    seen_existing: set[str] = set()
     incoming = []
-    for s in suggestions or []:
+    for s in items:
         if not isinstance(s, dict):
             raise SessionError("a suggestion is not a mapping")
         sid_ = s.get("id")
         if sid_ in by_id:
+            if sid_ in seen_existing:
+                raise SessionError(
+                    f"duplicate suggestion id in draft: {sid_!r}")
+            seen_existing.add(sid_)
             merged = dict(by_id[sid_])
             merged.update(copy.deepcopy(s))
             # status/proposal bookkeeping is server-owned: an editor cannot
@@ -483,26 +538,20 @@ def add_suggestions(name: str, session_id: str, suggestions: list,
         raise SessionConflict(
             "this draft changed since you opened it — reload and add "
             "again; nothing was written")
-    taken = {s.get("id") for s in draft.get("suggestions") or []}
-    for s in suggestions or []:
-        if not isinstance(s, dict):
-            raise SessionError("a suggestion is not a mapping")
-        s = dict(s)
-        sid_ = s.get("id")
-        if sid_:
-            if sid_ in taken:
-                raise SessionError(
-                    f"suggestion {sid_!r} already exists in this draft — "
-                    "edit the existing card instead of re-adding it")
-        else:
-            sid_ = new_suggestion_id()
-            while sid_ in taken:
-                sid_ = new_suggestion_id()
-            s["id"] = sid_
-        taken.add(sid_)
-        s.setdefault("selected", False)
-        s.setdefault("status", "open")
-        draft["suggestions"].append(s)
+    existing = draft.get("suggestions") or []
+    items = list(suggestions or [])
+    if len(existing) + len(items) > SUGGESTIONS_MAX:
+        raise SessionError(
+            f"a draft can hold at most {SUGGESTIONS_MAX} suggestions "
+            f"(currently {len(existing)}, adding {len(items)})")
+    taken = {s.get("id") for s in existing}
+    for s in items:
+        draft["suggestions"].append(
+            _sanitize_new_suggestion(
+                s, taken,
+                duplicate_msg="suggestion {sid!r} already exists in this "
+                              "draft — edit the existing card instead of "
+                              "re-adding it"))
     draft["revision"] = int(draft.get("revision") or 0) + 1
     validate_draft(name, draft)
     _save_yaml(_draft_path(name, session_id, draft_id), draft)
@@ -814,13 +863,22 @@ def prepare(name: str, session_id: str, *, selected_ids: list,
 
     # capture the exact base UNDER the lock — the draft included, so the
     # selection and its validations describe one consistent snapshot
+    knowledge_path = d / "simulation" / "knowledge.yaml"
+    disclosure_path = d / "simulation" / "party-knowledge.yaml"
     with _locked(name, "preparing the session changes"):
+        try:
+            publication.ensure_publishable(name)
+        except publication.PublicationConflictError as e:
+            raise SessionConflict(str(e))
         draft = load_draft(name, session_id, draft_id)
         if expected_draft_revision is not None \
                 and draft.get("revision") != expected_draft_revision:
             raise SessionConflict(
                 "this draft changed since you opened it — reload, reselect, "
                 "and prepare again; nothing was staged")
+        # always re-validate against live canon/notes so stale or hand-edited
+        # `validation: []` cannot bypass confirmation or evidence gates
+        validate_draft(name, draft)
         selected = _selected_open(draft, list(selected_ids or []))
         if not selected:
             raise SessionError(
@@ -839,9 +897,9 @@ def prepare(name: str, session_id: str, *, selected_ids: list,
         base_revisions = {
             "simulation/state.yaml": state_rev,
             "simulation/knowledge.yaml": publication.file_revision(
-                d / "simulation" / "knowledge.yaml"),
+                knowledge_path),
             "simulation/party-knowledge.yaml": publication.file_revision(
-                d / "simulation" / "party-knowledge.yaml"),
+                disclosure_path),
         }
         notes_rel = draft.get("notes_revision")
         if notes_rel:
@@ -930,112 +988,27 @@ def prepare(name: str, session_id: str, *, selected_ids: list,
         import shutil
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    # knowledge + disclosure after-images in memory (pure transforms; the
-    # save rides the acceptance publication, never an independent write)
-    knowledge_doc = knowledge.load(name)
-    facts_by_id = {f.get("id"): f for f in (knowledge_doc.get("facts") or [])}
-    fact_records = []
-    fact_suggestions = {}
-    for s in selected:
-        if s.get("kind") != "knowledge_fact":
-            continue
-        fact_suggestions[s["id"]] = len(fact_records)
-        # association semantics match the direct supersede path: a field
-        # the suggestion does not CARRY (key absent) inherits the old
-        # fact's value, so correcting a fact never silently strips it from
-        # its place pages or subject joins; an explicit [] clears
-        old = facts_by_id.get(s.get("supersedes_fact_id")) \
-            if s.get("supersedes_fact_id") else None
-        subjects = s.get("subjects")
-        if subjects is None and old is not None:
-            subjects = old.get("subjects")
-        place_ids = s.get("place_ids")
-        if place_ids is None and old is not None:
-            place_ids = old.get("place_ids")
-        fact_records.append({
-            "text": s.get("text"),
-            "visibility": s.get("visibility") or "dm_only",
-            "subjects": subjects,
-            "place_ids": place_ids,
-            "supersedes_fact_id": s.get("supersedes_fact_id") or None,
-        })
-    created_facts = {}
-    if fact_records:
-        state_doc_for_ids = yaml.safe_load(after_text) or {}
-        faction_ids = {f.get("id")
-                       for f in (state_doc_for_ids.get("factions") or [])}
-        try:
-            knowledge.apply_fact_records(name, knowledge_doc, faction_ids,
-                                         fact_records)
-        except knowledge.KnowledgeError as e:
-            raise SessionError(str(e))
-        # the records were appended to the doc in order: the created ids
-        # are exactly the doc's tail
-        new_ids = [f["id"] for f in knowledge_doc["facts"][
-            -len(fact_records):]]
-        created_facts = {sid_: new_ids[i] for sid_, i
-                         in fact_suggestions.items()}
-
-    disclosure_doc = briefing.load_disclosure(name)
-    disclosed = []
-    for s in selected:
-        if s.get("kind") != "party_disclosure":
-            continue
-        fid = s.get("fact_id") or created_facts.get(s.get("fact_suggestion"))
-        if not fid:
-            raise SessionError(
-                f"disclosure {s.get('id')} references a fact that this "
-                "batch does not create and that does not exist")
-        disclosed.append({"fact_id": fid, "week": event_week})
-    if disclosed:
-        facts_after = knowledge_doc.get("facts") or []
-        try:
-            disclosure_doc = briefing.disclosure_after_image(
-                disclosure_doc, facts_after, disclosed)
-        except ValueError as e:
-            raise SessionError(str(e))
-
-    # compile the final knowledge document into the POST-EFFECT state —
-    # starting from the old state would drop the resource/goal changes
-    after_doc = yaml.safe_load(after_text) or {}
-    after_doc["knowledge"] = knowledge.compile_state_section(
-        name, doc=knowledge_doc)
-    after_text = _dump(after_doc)
-
-    facts_added = [f for f in (knowledge_doc.get("facts") or [])
-                   if any(f.get("id") == created_facts.get(sid_)
-                          for sid_ in created_facts)]
-    facts_superseded = [s.get("supersedes_fact_id") for s in selected
-                        if s.get("kind") == "knowledge_fact"
-                        and s.get("supersedes_fact_id")]
-    diff_extra = {}
-    if facts_added:
-        diff_extra["facts_added"] = [
-            {"id": f.get("id"), "text": f.get("text"),
-             "visibility": f.get("visibility")} for f in facts_added]
-    if facts_superseded:
-        diff_extra["facts_superseded"] = facts_superseded
-    if disclosed:
-        diff_extra["disclosed"] = [
-            {"fact_id": d_["fact_id"],
-             "text": next((f.get("text") for f in
-                           (knowledge_doc.get("facts") or [])
-                           if f.get("id") == d_["fact_id"]), None)}
-            for d_ in disclosed]
-
     with _locked(name, "staging the session proposal"):
+        try:
+            publication.ensure_publishable(name)
+        except publication.PublicationConflictError as e:
+            raise SessionConflict(str(e))
         pending = proposals.find_pending(name)
         if pending:
             raise SessionConflict(
                 f"a proposal appeared while the session changes were being "
                 f"prepared ({pending.get('proposal_id')}) — nothing was "
                 "staged")
-        current = publication.file_revision(state_path)
-        if current != base_revisions["simulation/state.yaml"]:
-            raise SessionConflict(
-                "simulation/state.yaml changed while the session changes "
-                "were being prepared — prepare again against the current "
-                "state; nothing was staged")
+        for rel_key, target_path in (
+            ("simulation/state.yaml", state_path),
+            ("simulation/knowledge.yaml", knowledge_path),
+            ("simulation/party-knowledge.yaml", disclosure_path),
+        ):
+            if publication.file_revision(target_path) != base_revisions[rel_key]:
+                raise SessionConflict(
+                    f"{rel_key} changed while the session changes "
+                    "were being prepared — prepare again against the current "
+                    "state; nothing was staged")
         # the draft is re-read under this lock: an editor who saved while
         # the engine ran must not have that revision clobbered by the
         # prepared-status write (and the write itself rides the SAME lock
@@ -1047,6 +1020,124 @@ def prepare(name: str, session_id: str, *, selected_ids: list,
                 "prepared (another editor saved?) — nothing was staged; "
                 "reload, reselect, and prepare again")
         draft = live_draft
+
+        # knowledge + disclosure after-images built INSIDE Lock 2 against
+        # the verified base revisions (pure transforms; the save rides the
+        # acceptance publication, never an independent write)
+        knowledge_doc = knowledge.load(name)
+        facts_by_id = {f.get("id"): f
+                       for f in (knowledge_doc.get("facts") or [])}
+        fact_records = []
+        fact_suggestions = {}
+        for s in selected:
+            if s.get("kind") != "knowledge_fact":
+                continue
+            fact_suggestions[s["id"]] = len(fact_records)
+            # association semantics match the direct supersede path: a field
+            # the suggestion does not CARRY (key absent) inherits the old
+            # fact's value, so correcting a fact never silently strips it
+            # from its place pages, subject joins, provenance week, or
+            # source file; an explicit [] clears list associations
+            old = facts_by_id.get(s.get("supersedes_fact_id")) \
+                if s.get("supersedes_fact_id") else None
+            subjects = s.get("subjects")
+            if subjects is None and old is not None:
+                subjects = old.get("subjects")
+            place_ids = s.get("place_ids")
+            if place_ids is None and old is not None:
+                place_ids = old.get("place_ids")
+            week = s.get("week")
+            if week is None and old is not None:
+                week = old.get("week")
+            source_file = s.get("source_file") or ""
+            if not source_file and old is not None:
+                source_file = old.get("source_file") or ""
+            fact_records.append({
+                "text": s.get("text"),
+                "visibility": s.get("visibility") or "dm_only",
+                "subjects": subjects,
+                "place_ids": place_ids,
+                "week": week,
+                "source_file": source_file,
+                "supersedes_fact_id": s.get("supersedes_fact_id") or None,
+            })
+        created_facts = {}
+        if fact_records:
+            state_doc_for_ids = yaml.safe_load(after_text) or {}
+            faction_ids = {f.get("id")
+                           for f in (state_doc_for_ids.get("factions") or [])}
+            try:
+                knowledge.apply_fact_records(name, knowledge_doc, faction_ids,
+                                             fact_records)
+            except knowledge.KnowledgeConflict as e:
+                raise SessionConflict(str(e))
+            except knowledge.KnowledgeError as e:
+                raise SessionError(str(e))
+            # the records were appended to the doc in order: the created ids
+            # are exactly the doc's tail
+            new_ids = [f["id"] for f in knowledge_doc["facts"][
+                -len(fact_records):]]
+            created_facts = {sid_: new_ids[i] for sid_, i
+                             in fact_suggestions.items()}
+
+        disclosure_doc = briefing.load_disclosure(name)
+        disclosure_changed = False
+        facts_superseded = [s.get("supersedes_fact_id") for s in selected
+                            if s.get("kind") == "knowledge_fact"
+                            and s.get("supersedes_fact_id")]
+        if facts_superseded:
+            sup_set = set(facts_superseded)
+            before_rev = disclosure_doc.get("revealed") or []
+            filtered_rev = [r for r in before_rev
+                            if r.get("fact_id") not in sup_set]
+            if len(filtered_rev) != len(before_rev):
+                disclosure_doc["revealed"] = filtered_rev
+                disclosure_changed = True
+        disclosed = []
+        for s in selected:
+            if s.get("kind") != "party_disclosure":
+                continue
+            fid = s.get("fact_id") or created_facts.get(
+                s.get("fact_suggestion"))
+            if not fid:
+                raise SessionError(
+                    f"disclosure {s.get('id')} references a fact that this "
+                    "batch does not create and that does not exist")
+            disclosed.append({"fact_id": fid, "week": event_week})
+        if disclosed:
+            facts_after = knowledge_doc.get("facts") or []
+            try:
+                disclosure_doc = briefing.disclosure_after_image(
+                    disclosure_doc, facts_after, disclosed)
+                disclosure_changed = True
+            except ValueError as e:
+                raise SessionError(str(e))
+
+        # compile the final knowledge document into the POST-EFFECT state —
+        # starting from the old state would drop the resource/goal changes
+        after_doc = yaml.safe_load(after_text) or {}
+        after_doc["knowledge"] = knowledge.compile_state_section(
+            name, doc=knowledge_doc)
+        after_text = _dump(after_doc)
+
+        facts_added = [f for f in (knowledge_doc.get("facts") or [])
+                       if any(f.get("id") == created_facts.get(sid_)
+                              for sid_ in created_facts)]
+        diff_extra = {}
+        if facts_added:
+            diff_extra["facts_added"] = [
+                {"id": f.get("id"), "text": f.get("text"),
+                 "visibility": f.get("visibility")} for f in facts_added]
+        if facts_superseded:
+            diff_extra["facts_superseded"] = facts_superseded
+        if disclosed:
+            diff_extra["disclosed"] = [
+                {"fact_id": d_["fact_id"],
+                 "text": next((f.get("text") for f in
+                               (knowledge_doc.get("facts") or [])
+                               if f.get("id") == d_["fact_id"]), None)}
+                for d_ in disclosed]
+
         pid = proposals.new_id()
         decision = {
             "schema_version": DECISION_SCHEMA,
@@ -1066,7 +1157,7 @@ def prepare(name: str, session_id: str, *, selected_ids: list,
         extra_artifacts = {"decision": _dump(decision)}
         if fact_records:
             extra_artifacts["knowledge"] = _dump(knowledge_doc)
-        if disclosed:
+        if disclosure_changed:
             extra_artifacts["disclosure"] = _dump(disclosure_doc)
         pid = proposals.create(
             name, kind="session_changes",

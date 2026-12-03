@@ -1,6 +1,6 @@
 # 80 — Harden session staging, draft validation, and knowledge/disclosure consistency
 
-**Status:** proposed
+**Status:** completed (2026-12-02)
 **Priority:** P2 — TOCTOU in `sessions.prepare`; manual drafts accept forged fields and skip confirmation revalidation; knowledge upsert/supersede/reconcile have state-desync and post-commit 500 bugs
 **Area:** `studio/sessions.py`, `studio/routers/sessions.py`, `studio/knowledge.py`, `studio/routers/knowledge.py`
 **Found by:** adversarial review 2026-12-02
@@ -37,7 +37,21 @@
 
 ## Acceptance criteria
 
-- [ ] `sessions.prepare()` raises 409 (`SessionConflict`) if `knowledge.yaml` or `party-knowledge.yaml` changed between Lock 1 and Lock 2, and re-runs `validate_draft()` before staging — pinned by `studio/tests/test_sessions.py::test_prepare_rechecks_knowledge_revisions_and_revalidates`
-- [ ] `save_draft()`/`add_suggestions()` strip `status`/`proposal`/`accepted`, validate/deduplicate IDs, and enforce `SUGGESTIONS_MAX`; `list_sessions()` orders newest `created` first — pinned by `studio/tests/test_sessions.py::test_draft_sanitization_cap_and_session_order`
-- [ ] `knowledge` upsert refuses unknown IDs (404) and superseded facts (409/422), refuses double-supersession, preserves `week`/`source_file`, and `post_reconcile` tolerates facts missing `"id"` — pinned by `studio/tests/test_knowledge.py::test_knowledge_upsert_supersede_and_reconcile_guards`
-- [ ] `post_knowledge`/`post_supersede` run `compile_state_section()` under the campaign lock and mutating disclosure/reconcile routes call `ensure_publishable_409()` — pinned by `studio/tests/test_knowledge.py::test_knowledge_lock_and_publishable_gates`
+- [x] `sessions.prepare()` raises 409 (`SessionConflict`) if `knowledge.yaml` or `party-knowledge.yaml` changed between Lock 1 and Lock 2, and re-runs `validate_draft()` before staging — pinned by `studio/tests/test_sessions.py::test_prepare_rechecks_knowledge_revisions_and_revalidates`
+- [x] `save_draft()`/`add_suggestions()` strip `status`/`proposal`/`accepted`, validate/deduplicate IDs, and enforce `SUGGESTIONS_MAX`; `list_sessions()` orders newest `created` first — pinned by `studio/tests/test_sessions.py::test_draft_sanitization_cap_and_session_order`
+- [x] `knowledge` upsert refuses unknown IDs (404) and superseded facts (409/422), refuses double-supersession, preserves `week`/`source_file`, and `post_reconcile` tolerates facts missing `"id"` — pinned by `studio/tests/test_knowledge.py::test_knowledge_upsert_supersede_and_reconcile_guards`
+- [x] `post_knowledge`/`post_supersede` run `compile_state_section()` under the campaign lock and mutating disclosure/reconcile routes call `ensure_publishable_409()` — pinned by `studio/tests/test_knowledge.py::test_knowledge_lock_and_publishable_gates`
+
+## Implementation notes (2026-12-02)
+
+- **`studio/sessions.py`, `studio/routers/sessions.py`, `studio/server.py`:**
+  - Added `SessionNotFound(SessionError)` mapped to HTTP `404` globally in `server.py`; tightened `_check_id()` to verify the `{what}-` prefix so invalid IDs return `422` across all routes (including `GET /sessions/{id}` and `POST /extract`) while unknown valid IDs return `404`.
+  - Added `_sanitize_new_suggestion()` used by `save_draft()` and `add_suggestions()` to strip server-owned fields (`status`, `proposal`, `accepted`), validate client-supplied IDs against `_ID_RE` (`suggestion-` prefix), reject duplicates, and enforce `SUGGESTIONS_MAX` (also enforced on `update_draft()` along with duplicate-ID rejection).
+  - Updated `list_sessions()` to sort by `(created, session_id)` descending.
+  - Hardened `prepare()`: calls `publication.ensure_publishable(name)` under Lock 1 and Lock 2 (mapping `PublicationConflictError` to `SessionConflict`), re-runs `validate_draft(name, draft)` under Lock 1 before blocker/conflict/dependency checks, re-checks `simulation/state.yaml`, `simulation/knowledge.yaml`, and `simulation/party-knowledge.yaml` revisions under Lock 2, constructs knowledge/disclosure after-images and compiles `after_doc["knowledge"]` inside Lock 2, preserves `week` and `source_file` on `supersedes_fact_id`, and revokes any active party disclosure of superseded facts atomically on acceptance.
+- **`studio/knowledge.py`, `studio/briefing.py`, `studio/routers/knowledge.py`:**
+  - Added `KnowledgeNotFound(KnowledgeError)` (404) and `KnowledgeConflict(KnowledgeError)` (409).
+  - `_apply_upsert()` refuses unknown `fact_id` (404) and already-superseded facts (409); `apply_fact_records()`, `supersede()`, and `supersede_fact_tx()` refuse unknown IDs (404) and double-supersession (409) and carry forward `week` and `source_file` via `_carry_source_file()`.
+  - Disclosure consistency policy: transactional knowledge writes (`record_fact_tx`, `supersede_fact_tx`) capture `simulation/party-knowledge.yaml` in `base_revisions` and atomically sync active disclosures in the same `publication.publish()` transaction — superseding or downgrading a revealed fact away from `public` revokes it from `party-knowledge.yaml` (`disclosure_sync: "revoked"`), while editing a revealed `public` fact updates its revealed text (`disclosure_sync: "updated"`).
+  - Moved `compile_state_section()` inside `campaign_lock_nowait` in `post_knowledge` and `post_supersede`; added `ensure_publishable_409(name)` inside the lock on `post_reconcile`, `post_reveal`, and `post_revoke`; replaced `f["id"]` with `f.get("id")` in `post_reconcile`; raised `KnowledgeNotFound` from `briefing.reveal()` when `fact_id` does not exist so `post_reveal` returns 404.
+- **Test hygiene:** Fixed `studio/tests/test_simulation.py::test_create_state_long_city_name_matches_place_id` (from Ticket 79) to use `tmp_spine_root` instead of read-only `spine_root`.
