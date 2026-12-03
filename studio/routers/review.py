@@ -37,6 +37,7 @@ and an auto-accepting lore job calls it under the lock it already holds
 (ticket 02).
 """
 
+import fnmatch
 import hashlib
 import json
 import re
@@ -105,8 +106,10 @@ def _pending_file(campaign_dir: Path, rel: str) -> tuple[Path, str]:
     except ValueError:
         raise HTTPException(status_code=422,
                             detail=f"not a pending file of this campaign: {rel!r}")
-    if not any(PurePosixPath(inside).match(f"{sub}/{pat}")
-               for sub, pat in PENDING_PATTERNS):
+    parts = PurePosixPath(inside).parts
+    if not (len(parts) == 2 and any(
+            parts[0] == sub and fnmatch.fnmatchcase(parts[1], pat)
+            for sub, pat in PENDING_PATTERNS)):
         raise HTTPException(status_code=422,
                             detail=f"not a pending file of this campaign: {rel!r}")
     if not path.is_file():
@@ -582,7 +585,11 @@ def approve_items(name: str, d, body: ReviewBody, *,
         for e in fences:
             target = str(e.get("target") or "").strip()
             if (not target or "/" in target or "\\" in target
-                    or ".." in target or any(ord(ch) < 32 for ch in target)):
+                    or ":" in target or ".." in target
+                    or not target.lower().endswith(".md")
+                    or target.startswith(".")
+                    or spine.windows_hostile_stem(Path(target).stem)
+                    or any(ord(ch) < 32 for ch in target)):
                 # target is hand-editable: traversal refuses loudly (the
                 # input_fingerprints precedent), never probes outside
                 raise HTTPException(
@@ -590,7 +597,10 @@ def approve_items(name: str, d, body: ReviewBody, *,
                     detail=f"statblock target is not an entity page "
                            f"filename: {target!r}")
             rel = f"lore/entities/{target}"
-            page_path = d / rel
+            try:
+                page_path = publication._safe_target(d, rel)
+            except publication.PublicationError as ex:
+                raise HTTPException(status_code=422, detail=str(ex))
             if not page_path.is_file():
                 fences_skipped += 1  # the page went away; counted, not fatal
                 continue

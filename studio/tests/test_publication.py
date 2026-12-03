@@ -929,3 +929,16 @@ def test_resolve_apply_refuses_a_staged_image_that_does_not_hash(
     assert publication.unresolved_conflicts("testvale")
     assert (d / "lore" / "bad-image.yaml").read_text(
         encoding="utf-8") == "external\n"
+
+
+def test_tx_path_rejects_colon_and_nul(tmp_path):
+    """Ticket 72: _tx_path refuses drive colons, NUL bytes, and reserved
+    Windows names; spine.valid_page_name rejects leading dots."""
+    import pytest
+    import publication
+    import spine
+    for bad in ("D:evil", "tx\x00bad", "con", "tx1.", "../tx"):
+        with pytest.raises(publication.PublicationError):
+            publication._tx_path(tmp_path, bad)
+    assert not spine.valid_page_name(".hidden")
+    assert spine.valid_page_name("Alweric Tealeaf")

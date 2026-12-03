@@ -675,3 +675,40 @@ def test_decision_record_and_receipts_survive_inspection(client,
     assert dec_path.is_file()
     dec = yaml.safe_load(dec_path.read_text("utf-8"))
     assert dec["session_id"] == sid and dec["decided"]
+
+
+def test_session_detail_blocks_path_traversal(client, tmp_spine_root, tmp_path):
+    """Ticket 72: session_detail() and read_notes() refuse .. and absolute
+    paths in notes[].file and invalid draft_ids, and tolerate non-UTF-8 notes."""
+    import pytest
+    import sessions
+    import yaml
+
+    secret = tmp_path / "llm.env"
+    secret.write_text("LLM_API_KEY=secret-session-leak\n", encoding="utf-8")
+
+    r_create = client.post("/api/campaign/testvale/sessions",
+                           json={"title": "T72", "notes": "hello"})
+    assert r_create.status_code == 201, r_create.text
+    sid = r_create.json()["session_id"]
+    sdir = tmp_spine_root / "testvale" / "sessions" / sid
+    sfile = sdir / "session.yaml"
+
+    for bad_file in ("../../../../../llm.env", str(secret)):
+        doc = yaml.safe_load(sfile.read_text(encoding="utf-8"))
+        doc["notes"] = [{"file": bad_file, "revision": "r1"}]
+        sfile.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        r = client.get(f"/api/campaign/testvale/sessions/{sid}")
+        assert r.status_code in (404, 422), (bad_file, r.status_code, r.text)
+        assert "secret-session-leak" not in r.text
+        with pytest.raises(sessions.SessionError):
+            sessions.read_notes("testvale", sid)
+
+    # Non-UTF-8 notes file degrades cleanly in session_detail (no 500)
+    (sdir / "notes" / "0001.md").write_bytes(b"\xff\xfe\x80bad")
+    doc = yaml.safe_load(sfile.read_text(encoding="utf-8"))
+    doc["notes"] = [{"file": "notes/0001.md", "revision": "r1"}]
+    sfile.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    r = client.get(f"/api/campaign/testvale/sessions/{sid}")
+    assert r.status_code == 200
+    assert r.json()["notes"][0]["text"] is None

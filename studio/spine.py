@@ -722,7 +722,8 @@ def valid_page_name(page: str) -> bool:
     """A lore/entities page stem as it may appear in a URL path segment —
     a display name, but no separators, control chars, leading dot, or
     traversal."""
-    return bool(page) and ".." not in page and bool(_PAGE_STEM_RE.match(page))
+    return (bool(page) and not page.startswith(".")
+            and ".." not in page and bool(_PAGE_STEM_RE.match(page)))
 
 
 def entity_page_filename(name: str) -> str:

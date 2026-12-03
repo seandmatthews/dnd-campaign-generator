@@ -74,6 +74,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -235,8 +236,12 @@ def _tx_root(campaign_dir: Path) -> Path:
 
 
 def _tx_path(campaign_dir: Path, tx_id: str) -> Path:
-    if (not tx_id or "/" in tx_id or "\\" in tx_id or ".." in tx_id
-            or tx_id.startswith(".")):
+    if (not isinstance(tx_id, str)
+            or not tx_id
+            or not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]*", tx_id)
+            or ".." in tx_id
+            or tx_id != tx_id.rstrip(" .")
+            or spine.windows_hostile_stem(Path(tx_id).stem)):
         raise PublicationError(f"invalid transaction id: {tx_id!r}")
     return _tx_root(campaign_dir) / tx_id
 

@@ -686,3 +686,48 @@ def test_host_testserver_and_extra_hosts_origin(client, monkeypatch):
     assert server._same_origin("http://dm.local:8765", port=8765)
     assert server._same_origin("http://gm.lan:9000", port=8765)
     assert not server._same_origin("http://evil.local", port=8765)
+
+
+# ------------------------------------------- ticket 72: path containment pins
+
+
+def test_proposals_load_blocks_path_traversal(client, tmp_spine_root, tmp_path):
+    """Ticket 72: proposals.load() refuses relative (../../), absolute, and
+    non-string extra artifact paths, and preserves exact CRLF bytes."""
+    import proposals
+    import yaml
+
+    secret = tmp_path / "host-secret.yaml"
+    secret.write_text("api_key: super-secret\n", encoding="utf-8")
+
+    camp = tmp_spine_root / "testvale"
+    bdir = camp / "simulation" / "proposals" / "20261202T000000-evil0001"
+    (bdir / "artifacts" / "chronicle").mkdir(parents=True)
+    (bdir / "artifacts" / "state.yaml").write_bytes(b"meta:\r\n  clock:\r\n    week: 4\r\n")
+    (bdir / "artifacts" / "timeline-entries.yaml").write_text("[]\n", encoding="utf-8")
+    (bdir / "artifacts" / "diff.json").write_text("{}\n", encoding="utf-8")
+
+    # 1. Clean bundle preserves CRLF verbatim
+    base_manifest = {
+        "schema_version": 1,
+        "proposal_id": "20261202T000000-evil0001",
+        "kind": "simulated_week",
+        "status": "pending",
+        "artifacts": {"state": "artifacts/state.yaml",
+                      "timeline_entries": "artifacts/timeline-entries.yaml",
+                      "diff": "artifacts/diff.json"},
+    }
+    (bdir / "proposal.yaml").write_text(yaml.safe_dump(base_manifest), encoding="utf-8")
+    loaded = proposals.load("testvale", "20261202T000000-evil0001")
+    assert "\r\n" in loaded["state_text"]
+
+    # 2. Traversal / absolute / non-string extra artifact paths refused
+    for bad_rel in ("../../../../../host-secret.yaml", str(secret), ["a", "b"]):
+        m = {**base_manifest,
+             "artifacts": {**base_manifest["artifacts"], "leak": bad_rel}}
+        (bdir / "proposal.yaml").write_text(yaml.safe_dump(m), encoding="utf-8")
+        with pytest.raises(proposals.ProposalError):
+            proposals.load("testvale", "20261202T000000-evil0001")
+        r = client.get("/api/campaign/testvale/simulation/proposal")
+        assert r.status_code == 422, (bad_rel, r.status_code, r.text)
+        assert "super-secret" not in r.text

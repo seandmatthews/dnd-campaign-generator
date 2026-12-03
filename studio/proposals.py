@@ -49,11 +49,45 @@ def _root(campaign_dir: Path) -> Path:
 
 
 def _bundle(name: str, proposal_id: str) -> Path:
-    if (not proposal_id or not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]*",
-                                            proposal_id)
-            or ".." in proposal_id):
+    if (not isinstance(proposal_id, str)
+            or not proposal_id
+            or not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._-]*", proposal_id)
+            or ".." in proposal_id
+            or proposal_id != proposal_id.rstrip(" .")
+            or spine.windows_hostile_stem(Path(proposal_id).stem)):
         raise ProposalError(f"invalid proposal id: {proposal_id!r}")
     return _root(spine.campaign_dir(name)) / proposal_id
+
+
+def _safe_bundle_path(bdir: Path, rel) -> Path:
+    """Validate that a manifest artifact path stays strictly inside bdir."""
+    if not isinstance(rel, str):
+        raise ProposalError(f"invalid artifact path: {rel!r}")
+    text = rel.strip().replace("\\", "/")
+    if (not text or text.startswith("/") or ":" in text
+            or ".." in text.split("/")
+            or any(ord(ch) < 32 for ch in text)):
+        raise ProposalError(f"unsafe artifact path: {rel!r}")
+    root = bdir.resolve()
+    target = (bdir / text).resolve()
+    try:
+        inside = target.relative_to(root).as_posix()
+    except ValueError:
+        raise ProposalError(f"artifact path escapes bundle: {rel!r}")
+    if not inside or inside == ".":
+        raise ProposalError(f"unsafe artifact path: {rel!r}")
+    return target
+
+
+def _safe_leaf_name(val: str, kind: str) -> str:
+    text = str(val or "").strip()
+    if (not text or "/" in text or "\\" in text or ":" in text
+            or ".." in text or text.startswith(".")
+            or any(ord(ch) < 32 for ch in text)
+            or text != text.rstrip(" .")
+            or spine.windows_hostile_stem(Path(text).stem)):
+        raise ProposalError(f"invalid {kind} filename: {val!r}")
+    return text
 
 
 def new_id() -> str:
@@ -122,17 +156,19 @@ def create(name: str, *, base_week, proposed_week, base_revisions: dict,
     for k, v in (manifest_extra or {}).items():
         manifest[k] = v
     for fname, text in sorted((extra_artifacts or {}).items()):
-        spine.write_text_atomic(bdir / "artifacts" / f"{fname}.yaml", text)
-        manifest["artifacts"][fname] = f"artifacts/{fname}.yaml"
+        safe_fname = _safe_leaf_name(fname, "extra artifact")
+        spine.write_text_atomic(bdir / "artifacts" / f"{safe_fname}.yaml", text)
+        manifest["artifacts"][safe_fname] = f"artifacts/{safe_fname}.yaml"
     state_text = artifacts.get("state") or ""
     spine.write_text_atomic(bdir / "artifacts" / "state.yaml", state_text)
     manifest["artifacts"]["state"] = "artifacts/state.yaml"
     chronicles = artifacts.get("chronicles") or {}
     for fn in sorted(chronicles):
-        spine.write_text_atomic(bdir / "artifacts" / "chronicle" / fn,
+        safe_fn = _safe_leaf_name(fn, "chronicle")
+        spine.write_text_atomic(bdir / "artifacts" / "chronicle" / safe_fn,
                                 chronicles[fn])
-        manifest["artifacts"].setdefault("chronicles", {})[fn] = \
-            f"artifacts/chronicle/{fn}"
+        manifest["artifacts"].setdefault("chronicles", {})[safe_fn] = \
+            f"artifacts/chronicle/{safe_fn}"
     entries = artifacts.get("entries") or []
     spine.write_text_atomic(bdir / "artifacts" / "timeline-entries.yaml",
                             spine.dump_yaml(entries))
@@ -249,13 +285,13 @@ def load(name: str, proposal_id: str) -> dict:
     out = {"manifest": manifest, "proposal_id": str(manifest.get(
         "proposal_id") or proposal_id)}
     try:
-        out["state_text"] = (arts / "state.yaml").read_text(encoding="utf-8")
+        out["state_text"] = (arts / "state.yaml").read_bytes().decode("utf-8")
         chron = {}
         cdir = arts / "chronicle"
         if cdir.is_dir():
             for p in sorted(cdir.iterdir()):
                 if p.is_file():
-                    chron[p.name] = p.read_text(encoding="utf-8")
+                    chron[p.name] = p.read_bytes().decode("utf-8")
         out["chronicles"] = chron
         entries = yaml.safe_load(
             (arts / "timeline-entries.yaml").read_text(encoding="utf-8"))
@@ -284,17 +320,22 @@ def load(name: str, proposal_id: str) -> dict:
         diff = json.loads((arts / "diff.json").read_text(encoding="utf-8"))
         out["diff"] = diff if isinstance(diff, dict) else {}
         # session_changes and future kinds declare additional after-images
-        # (knowledge/disclosure/decision records) through the manifest; a
-        # declared-but-unreadable one is the same damaged-bundle condition
-        # as a damaged state — the except below names it
+        # (knowledge/disclosure/decision records) through the manifest; every
+        # path must resolve strictly inside this bundle (ticket 72).
         out["extra"] = {}
-        for key, rel in (manifest.get("artifacts") or {}).items():
+        arts_map = manifest.get("artifacts")
+        if arts_map is not None and not isinstance(arts_map, dict):
+            raise ProposalError("manifest artifacts must be a mapping")
+        for key, rel in (arts_map or {}).items():
             if key in ("state", "chronicles", "timeline_entries", "goal_updates",
                        "findings", "changes", "replay", "diff"):
                 continue
+            extra_path = _safe_bundle_path(bdir, rel)
             out["extra"][key] = yaml.safe_load(
-                (bdir / rel).read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError, ValueError) as e:
+                extra_path.read_bytes().decode("utf-8"))
+    except ProposalError:
+        raise
+    except (OSError, yaml.YAMLError, ValueError, UnicodeDecodeError) as e:
         raise ProposalError(f"proposal {proposal_id} is damaged: {e}")
     return out
 

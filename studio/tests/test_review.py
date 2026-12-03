@@ -522,3 +522,15 @@ def test_stale_viewed_draft_delete_advises_refresh(client, tmp_spine_root):
     msg = r.json()["error"]
     assert "refresh the review queue, re-read the draft, and delete" in msg
     assert path.exists(), "nothing was written or removed"
+
+
+def test_pending_file_rejects_nested_subdirectories(client, tmp_spine_root):
+    """Ticket 72: _pending_file only accepts direct children of lore/ or
+    simulation/, refusing nested archive/lore/pending-*.yaml paths."""
+    nested = tmp_spine_root / "testvale" / "archive" / "lore" / "pending-old.yaml"
+    nested.parent.mkdir(parents=True, exist_ok=True)
+    nested.write_text("entries: []\n", encoding="utf-8")
+    r = client.post("/api/campaign/testvale/review/delete",
+                    json={"file": "archive/lore/pending-old.yaml", "all": True})
+    assert r.status_code == 422, r.text
+    assert nested.is_file(), "nested file must never be deleted"

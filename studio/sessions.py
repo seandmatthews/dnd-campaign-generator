@@ -303,6 +303,26 @@ def append_notes(name: str, session_id: str, notes: str,
     return doc
 
 
+def _safe_session_file(sdir: Path, rel) -> Path:
+    """Validate that a session-relative notes file stays strictly inside sdir."""
+    if not isinstance(rel, str):
+        raise SessionError(f"invalid notes file path: {rel!r}")
+    text = rel.strip().replace("\\", "/")
+    if (not text or text.startswith("/") or ":" in text
+            or ".." in text.split("/")
+            or any(ord(ch) < 32 for ch in text)):
+        raise SessionError(f"unsafe notes file path: {rel!r}")
+    root = sdir.resolve()
+    target = (sdir / Path(*text.split("/"))).resolve()
+    try:
+        inside = target.relative_to(root).as_posix()
+    except ValueError:
+        raise SessionError(f"notes file escapes session directory: {rel!r}")
+    if not inside or inside == ".":
+        raise SessionError(f"unsafe notes file path: {rel!r}")
+    return target
+
+
 def read_notes(name: str, session_id: str, rel: str | None = None) -> tuple:
     """(text, revision) for one notes revision — the latest when rel is
     None. rel must be one of the session's RECORDED revisions: evidence
@@ -316,10 +336,11 @@ def read_notes(name: str, session_id: str, rel: str | None = None) -> tuple:
     if entry is None:
         raise SessionError(
             f"{rel!r} is not a recorded notes revision of this session")
-    path = _session_dir(name, session_id) / Path(*entry["file"].split("/"))
+    path = _safe_session_file(_session_dir(name, session_id),
+                              entry.get("file"))
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         raise SessionError(f"notes revision {entry['file']} is unreadable: {e}")
     return text, str(entry.get("revision") or "")
 
@@ -1208,14 +1229,17 @@ def session_detail(name: str, session_id: str) -> dict:
     sdir = _session_dir(name, session_id)
     notes = []
     for entry in session.get("notes") or []:
-        path = sdir / Path(*entry["file"].split("/"))
+        if not isinstance(entry, dict):
+            continue
+        path = _safe_session_file(sdir, entry.get("file"))
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             text = None
         notes.append({**entry, "text": text})
     drafts = []
     for draft_id in session.get("drafts") or []:
+        _check_id(str(draft_id), "draft")
         draft = spine.read_yaml_dict(sdir / "drafts" / f"{draft_id}.yaml")
         if draft:
             drafts.append(draft)

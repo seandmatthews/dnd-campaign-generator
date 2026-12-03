@@ -227,3 +227,18 @@ def test_append_uses_dominant_newline_even_after_one_pasted_crlf():
         "two\r\n", ""), "the pasted CRLF line survives untouched"
     fence = out[out.index("```statblock"):]
     assert "\r\n" not in fence, "the fence follows the page's dominant LF"
+
+
+def test_statblock_target_containment(client, tmp_spine_root):
+    """Ticket 72: statblock fence target must be a safe .md filename (no
+    colon, no non-.md, no reserved Windows device stem)."""
+    import json
+    pending = tmp_spine_root / "testvale" / "lore" / "pending-fences.yaml"
+    for bad in ("not-markdown.txt", "D:evil.md", "con.md", ".hidden.md"):
+        pending.write_text(json.dumps({
+            "statblock_fences": [{"id": "sf1", "target": bad,
+                                  "fence": "```statblock\nAC: 12\n```"}]
+        }), encoding="utf-8")
+        r = client.post("/api/campaign/testvale/review/approve",
+                        json={"file": "lore/pending-fences.yaml", "all": True})
+        assert r.status_code == 422, (bad, r.status_code, r.text)
