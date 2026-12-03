@@ -1063,6 +1063,79 @@ def test_llm_prompt_carries_project_guidance():
     print("  prompt: the faction template teaches the project actions  OK")
 
 
+def test_restricted_project_never_leaks_to_rumors_or_narrator(tmp_path):
+    """Ticket 83:
+    1. Restricted project completion effects and DM session effects (including
+       set_field on secret) never spawn eyewitness rumors.
+    2. write_chronicle() passes public_action (not private restricted-project
+       action text) to llm.narrate_week().
+    """
+    import effects
+    import rumors
+
+    s = state(week=5)
+    proj = mk(s, {
+        "id": "vault_tunnel", "faction_id": "wardens",
+        "title": "Secret Vault Tunnel",
+        "objective": "Tunnel beneath the Mint vault",
+        "visibility": "restricted",
+        "progress": 2, "target": 3, "status": "active",
+        "completion": {
+            "text": "The secret vault door is breached.",
+            "effects": [{
+                "type": "set_resource", "faction_id": "wardens",
+                "resource": "coin", "before": "low", "after": "high",
+                "reason": "SECRET_COMPLETION_CODEWORD looted from Mint vault",
+            }],
+        },
+    })
+    # Also apply a DM session effect touching a faction's secret
+    applied, errs = effects.apply_effects(s, [{
+        "id": "sess-eff-1", "type": "set_field", "faction_id": "wardens",
+        "field": "secret", "after": "top secret note",
+        "reason": "SECRET_SESSION_EFFECT_REASON",
+    }], week=5)
+    assert applied == 1 and not errs, errs
+
+    props = [{
+        "actor": "wardens", "action": "Dig SECRET_TUNNEL_PLAN under the vault",
+        "public_action": "Wardens reinforced their cellar stonework",
+        "target": "self", "intent": "work_project", "project_id": proj["id"],
+        "resources_committed": {}, "risk_acceptance": "medium",
+    }]
+    outs = [outcome("wardens", 3, True)]
+    outs[0]["action"] = props[0]["action"]
+    tick.apply_outcomes(s, outs, props)
+    projects.apply_week(s, props, outs)
+
+    spawned = rumors.spawn_from_events(s)
+    claims = " | ".join(r["claim"] for r in spawned)
+    assert "SECRET_COMPLETION_CODEWORD" not in claims, claims
+    assert "SECRET_SESSION_EFFECT_REASON" not in claims, claims
+    assert "SECRET_TUNNEL_PLAN" not in claims, claims
+    assert "Wardens reinforced their cellar stonework" in claims, claims
+
+    # Narrator receives sanitized public_action, never private action
+    captured_outcomes = []
+    saved_narrate = tick.llm.narrate_week
+    saved_chron_dir = tick.CHRONICLE_DIR
+    tick.CHRONICLE_DIR = tmp_path / "chronicle"
+    def spy_narrate(place_label, week, outcomes_arg, summary, pub_facts):
+        captured_outcomes.extend(outcomes_arg)
+        return "Prose.\nTITLE: Quiet Week"
+    tick.llm.narrate_week = spy_narrate
+    try:
+        tick.write_chronicle(s, 5, outs, proposals=props)
+    finally:
+        tick.llm.narrate_week = saved_narrate
+        tick.CHRONICLE_DIR = saved_chron_dir
+    assert captured_outcomes
+    assert all("SECRET_TUNNEL_PLAN" not in o["action"] for o in captured_outcomes), \
+        captured_outcomes
+    assert any("Wardens reinforced their cellar stonework" in o["action"]
+               for o in captured_outcomes), captured_outcomes
+
+
 if __name__ == "__main__":
     for fn in [
         test_normalize_fills_defaults_and_mints_ids_once,

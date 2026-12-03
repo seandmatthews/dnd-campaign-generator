@@ -270,6 +270,7 @@ def _apply_one(state, effect, week):
             "project_id": pid,
             "text": f"{effect['reason']} ({detail})",
             "effect": eid,
+            "internal": True,
         }
         if effect.get("source"):
             ev["source"] = str(effect["source"])
@@ -297,6 +298,7 @@ def _apply_one(state, effect, week):
         "actor": fid,
         "text": str(effect["reason"]).strip(),
         "effect": eid,
+        "internal": True,
     }
     if effect.get("source"):
         ev["source"] = str(effect["source"])

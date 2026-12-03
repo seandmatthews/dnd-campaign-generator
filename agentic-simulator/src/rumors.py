@@ -34,6 +34,12 @@ def spawn_from_events(state):
     for event in state.get("events", []):
         if event["week"] != week or event["actor"] == "world":
             continue
+        # Internal/mechanical audit events (DM session effects, restricted
+        # project completion effects, dm_only records) never spawn eyewitness
+        # rumors to rivals.
+        if (event.get("internal") or event.get("private")
+                or event.get("effect") or event.get("visibility") == "dm_only"):
+            continue
         rumor = {
             "id": "rumor_%04d" % (base + len(spawned) + 1),
             "born_week": week,

@@ -71,8 +71,9 @@ def facts_for(state, faction_id):
         text = str(fact.get("text") or "").strip()
         if not text:
             continue
-        known_to = fact.get("known_to") or []
-        if fact.get("visibility") == "public" or faction_id in known_to:
+        known_to = fact.get("known_to")
+        known_match = isinstance(known_to, list) and faction_id in known_to
+        if fact.get("visibility") == "public" or known_match:
             out.append({"id": fact.get("id"), "text": text})
     return out
 

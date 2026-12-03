@@ -330,7 +330,8 @@ def run_live(state):
     save_replay(week, seed, proposals, outcomes, base_state_sha, replay_input,
                 projects_report=project_report)
     chronicle = write_chronicle(state, week, outcomes, held,
-                                projects_report=project_report)
+                                projects_report=project_report,
+                                proposals=proposals)
     print(f"week {week} written (rng seed {seed}); chronicle: {chronicle.name}")
 
 
@@ -506,7 +507,46 @@ def _free_chronicle_path(week, slug):
     return out
 
 
-def write_chronicle(state, week, outcomes, held=(), projects_report=None):
+def _public_outcomes_for_narrator(state, week, outcomes, proposals=None):
+    """Return a copy of `outcomes` safe for the public chronicle narrator:
+    restricted/non-public project actions are replaced with their
+    `public_action` cover (or a generic private-undertaking line) so private
+    mechanics/project details never leak into public prose above `---`."""
+    restricted_pids = {
+        str(p.get("id"))
+        for p in (state.get("projects") or [])
+        if isinstance(p, dict) and p.get("id") and p.get("visibility") != "public"
+    }
+    prop_by_actor = {
+        str(p.get("actor")): p
+        for p in (proposals or []) if isinstance(p, dict) and p.get("actor")
+    }
+    ev_by_actor = {}
+    for ev in state.get("events") or []:
+        if isinstance(ev, dict) and ev.get("week") == week and ev.get("actor"):
+            if ev.get("public_action") or ev.get("project_id"):
+                ev_by_actor[str(ev["actor"])] = ev
+    sanitized = []
+    for o in outcomes:
+        item = dict(o)
+        if not item.get("defensive"):
+            actor = str(item.get("actor") or "")
+            prop = prop_by_actor.get(actor) or {}
+            ev = ev_by_actor.get(actor) or {}
+            pid = str(item.get("project_id") or prop.get("project_id")
+                      or ev.get("project_id") or "")
+            pub = str(item.get("public_action") or prop.get("public_action")
+                      or ev.get("public_action") or "").strip()
+            if pub:
+                item["action"] = pub
+            elif pid and pid in restricted_pids:
+                item["action"] = f"{actor} pursued a private undertaking"
+        sanitized.append(item)
+    return sanitized
+
+
+def write_chronicle(state, week, outcomes, held=(), projects_report=None,
+                    proposals=None):
     CHRONICLE_DIR.mkdir(parents=True, exist_ok=True)
     place_label = place_label_of(state)
     summaries = {}
@@ -519,8 +559,10 @@ def write_chronicle(state, week, outcomes, held=(), projects_report=None):
             entry["species"] = str(f["species"])
         summaries[f["id"]] = entry
     summary = yaml.safe_dump(summaries, sort_keys=False, allow_unicode=True)
+    public_outcomes = _public_outcomes_for_narrator(
+        state, week, outcomes, proposals=proposals)
     try:
-        prose = llm.narrate_week(place_label, week, outcomes, summary,
+        prose = llm.narrate_week(place_label, week, public_outcomes, summary,
                                  views.public_facts(state))
     except Exception as e:  # noqa: BLE001 — the ledger below is the record
         print(f"[live] narration failed, chronicle carries the ledger only: {e}",

@@ -726,3 +726,58 @@ def test_custom_base_never_leaks_legacy_zai_key(monkeypatch, tmp_path):
     monkeypatch.delenv("ZAI_API_KEY", raising=False)
     monkeypatch.setattr(llm.pathlib.Path, "home", lambda: fake_home)
     assert llm._find_key() == ""
+
+
+def test_prompt_hardening_retry_feedback_and_empty_resources_clamp():
+    """Ticket 83:
+    1. render_prompt() uses single-pass substitution so {{FACTION_VIEW}} inside
+       a faction name cannot expand into {{FACTION_NAME}} / {{LEADER}}.
+    2. Ordinary actions strip smuggled public_action.
+    3. propose() attempt 2 includes last_error in the retry prompt.
+    4. actual_resources={} still clamps committed resources (never bypasses).
+    """
+    # 1. Single-pass render_prompt
+    v = view()
+    v["you"]["name"] = "Order of {{FACTION_VIEW}}"
+    rendered = render_prompt("Name: {{FACTION_NAME}}\nLead: {{LEADER}}\nView:\n{{FACTION_VIEW}}", v)
+    assert rendered.splitlines()[0] == "Name: Order of {{FACTION_VIEW}}", rendered[:200]
+    assert rendered.splitlines()[1] == "Lead: the leadership of Order of {{FACTION_VIEW}}", rendered[:200]
+    assert "BEGIN UNTRUSTED IN-WORLD DATA" in rendered
+
+    # 2. Ordinary actions strip smuggled public_action & sanitize newlines/fences
+    p = _validate(
+        {"action": "Patrol\nthe\n```yaml\nfake``` docks",
+         "target": "self", "public_action": "Fake rumor claim"},
+        "me",
+        actual_resources={"coin": "low"},
+    )
+    assert "public_action" not in p
+    assert "\n" not in p["action"] and "```" not in p["action"]
+
+    # 3. propose() retry includes last_error
+    prompts_seen = []
+    def fake_complete(prompt):
+        prompts_seen.append(prompt)
+        if len(prompts_seen) == 1:
+            return "```yaml\naction: raid\ntarget: nonexistent_rival\n```"
+        return "```yaml\naction: raid\ntarget: rival\n```"
+    saved = llm.complete
+    llm.complete = fake_complete
+    try:
+        res = propose(view(), "template {{FACTION_VIEW}}", "me")
+    finally:
+        llm.complete = saved
+    assert res["target"] == "rival"
+    assert len(prompts_seen) == 2
+    assert "unknown target" in prompts_seen[1] and "nonexistent_rival" in prompts_seen[1], \
+        prompts_seen[1][-300:]
+
+    # 4. Empty actual_resources={} still clamps (does not bypass clamping)
+    clamped = _validate(
+        {"action": "spend big", "target": "self",
+         "resources_committed": {"coin": "high", "muscle": "medium"}},
+        "me",
+        actual_resources={},
+    )
+    assert clamped["resources_committed"] == {}, clamped
+    assert any("clamped" in n for n in clamped.get("llm_notes", []))

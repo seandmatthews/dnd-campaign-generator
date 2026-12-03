@@ -365,6 +365,61 @@ def test_replay_without_network_is_identical():
     print("  replay: same seed + normalized proposals -> identical outcomes  OK")
 
 
+def test_rule_v3_ordinary_attack_does_not_overwrite_work_project():
+    """Ticket 83: an ordinary attack on a faction running work_project must
+    mark the defender's contest row defensive=True so consolidate_outcomes()
+    never zeroes out a successful work_project roll or mislabels its event."""
+    import projects
+    import tick
+
+    state = state_for("a", "b")
+    state["projects"] = [{
+        "id": "ferry", "faction_id": "b", "title": "Build the ferry",
+        "objective": "Bridge the crossing", "visibility": "public",
+        "progress": 0, "target": 3, "status": "active",
+    }]
+    props = [
+        {"actor": "a", "action": "Raid B's docks", "target": "b",
+         "resources_committed": {}, "risk_acceptance": "medium"},
+        {"actor": "b", "action": "Build the ferry", "target": "self",
+         "intent": "work_project", "project_id": "ferry",
+         "resources_committed": {}, "risk_acceptance": "medium"},
+    ]
+    # Find a seed where A beats B in the contest AND B's uncontested work succeeds
+    chosen_outcomes = None
+    for seed in range(1, 5000):
+        resolve.set_rng(seed)
+        outs = resolve_tick(props, state)
+        b_contest = [o for o in outs if o["actor"] == "b" and o["contested"]][0]
+        b_own = [o for o in outs if o["actor"] == "b" and not o["contested"]][0]
+        if not b_contest["success"] and b_own["success"]:
+            chosen_outcomes = outs
+            break
+    assert chosen_outcomes is not None, "could not find test seed"
+    b_contest = [o for o in chosen_outcomes if o["actor"] == "b" and o["contested"]][0]
+    assert b_contest["defensive"] is True
+    assert "Build the ferry" not in b_contest["action"]
+    cons = resolve.consolidate_outcomes(chosen_outcomes, props)
+    assert cons["b"]["success"] is True and cons["b"]["contested"] is False
+    deltas = projects.week_deltas(props, chosen_outcomes)
+    assert deltas["ferry"]["delta"] >= 1, deltas
+    tick.apply_outcomes(state, chosen_outcomes, props)
+    b_ev = [e for e in state["events"] if e["actor"] == "b"][0]
+    assert "succeeded" in b_ev["text"] and "contested vs a" not in b_ev["text"], b_ev
+
+
+def test_resolve_tick_state_none_resolves_mutual_contests():
+    """Ticket 83: resolve_tick(proposals, state=None) must still resolve
+    mutual attacks between proposers instead of silently skipping all contests."""
+    resolve.set_rng(7)
+    out = resolve_tick([approx("a", target="b"), approx("b", target="a")],
+                       state=None)
+    by = {o["actor"]: o for o in out}
+    assert by["a"]["contested"] is True and by["a"]["vs"] == "b"
+    assert by["b"]["contested"] is True and by["b"]["vs"] == "a"
+    assert sum(1 for o in out if o["success"]) == 1
+
+
 if __name__ == "__main__":
     for fn in [
         test_uncontested_resolves_against_dc,
@@ -384,6 +439,8 @@ if __name__ == "__main__":
         test_besieged_stack,
         test_replay_without_network_is_identical,
         test_dry_run_week_replay,
+        test_rule_v3_ordinary_attack_does_not_overwrite_work_project,
+        test_resolve_tick_state_none_resolves_mutual_contests,
     ]:
         fn()
     print("all resolver tests passed")

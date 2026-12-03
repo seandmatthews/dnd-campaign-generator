@@ -313,6 +313,29 @@ def test_state_default_points_at_campaign_data_root():
     print("  anchor: STATE_FILE resolves from __file__, cwd-independent  OK")
 
 
+def test_scalar_known_to_never_substring_matches():
+    """Ticket 83: a hand-edited scalar known_to='iron_guild' must never
+    substring-match faction 'iron', and integer known_to must not crash."""
+    state = mini_state()
+    state["factions"].append({
+        "id": "iron", "name": "Iron Company", "kind": "guild",
+        "goal": "Forge steel", "resources": {"coin": "low", "muscle": "low", "legitimacy": "low"},
+    })
+    state["knowledge"] = [
+        {"id": "f1", "text": "Secret meant for iron_guild only",
+         "visibility": "restricted", "known_to": "iron_guild"},
+        {"id": "f2", "text": "Numeric known_to",
+         "visibility": "restricted", "known_to": 42},
+        {"id": "f3", "text": "Properly addressed to iron",
+         "visibility": "restricted", "known_to": ["iron"]},
+    ]
+    v = faction_view(state, "iron")
+    texts = [f["text"] for f in v.get("facts_you_know", [])]
+    assert "Secret meant for iron_guild only" not in texts, texts
+    assert "Numeric known_to" not in texts, texts
+    assert "Properly addressed to iron" in texts, texts
+
+
 if __name__ == "__main__":
     for fn in [
         test_cli_prints_the_faction_view_as_yaml,
@@ -326,6 +349,7 @@ if __name__ == "__main__":
         test_faction_kind_may_be_omitted,
         test_faction_name_and_resources_may_be_omitted,
         test_species_rides_views_when_present,
+        test_scalar_known_to_never_substring_matches,
     ]:
         fn()
     print("all views tests passed")

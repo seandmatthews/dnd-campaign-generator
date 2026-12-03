@@ -216,8 +216,8 @@ def resolve_tick(proposals, state=None):
         # llm._validate, and the lookup must key the same way
         faction_map = {str(f["id"]): f for f in state.get("factions", [])}
     else:
-        # no state: only mutual contests between proposers are decidable
-        faction_map = {}
+        # no state: contests between active proposers are still decidable
+        faction_map = {str(actor): {"id": actor} for actor in by_actor}
 
     # collect contests: an edge attacker->target in proposal order; a mutual
     # pair (A->B and B->A) collapses to one contest. Each attack on an
@@ -273,23 +273,52 @@ def resolve_tick(proposals, state=None):
             dside = roll_for(defender)
         else:  # inactive: deterministic defense from their state, no LLM
             dside = defensive_roll(faction_map[defender])
-        attacker_wins = a["total"] > dside["total"]  # ties go to the defender
+        ap = by_actor[attacker]
+        dp = by_actor.get(defender)
+        mutual = bool(dp and dp.get("target") == attacker)
+        direct_project_clash = bool(
+            dp
+            and ap.get("intent") == "sabotage_project"
+            and dp.get("intent") == "work_project"
+            and ap.get("project_id")
+            and ap.get("project_id") == dp.get("project_id")
+        )
+        if mutual and a["total"] == dside["total"]:
+            # Symmetric mutual attack: break ties fairly via RNG instead of
+            # letting proposal/roster order give the second faction a permanent
+            # defender advantage.
+            attacker_wins = bool(_rng.choice((True, False)))
+        else:
+            attacker_wins = a["total"] > dside["total"]  # ties go to the defender
         winner, loser = (attacker, defender) if attacker_wins else (defender, attacker)
         for actor, won in ((winner, True), (loser, False)):
             own = a if actor is attacker else dside
             other = dside if actor is attacker else a
-            inactive = defender not in by_actor and actor == defender
+            # Rule v3: any defender who did NOT target this attacker — unless
+            # the attacker is directly sabotaging the same project the defender
+            # is working — is defending here (not executing their own proposal).
+            # Marking the contest row defensive=True ensures consolidate_outcomes()
+            # never lets an ordinary attack clobber the defender's own uncontested
+            # action (such as work_project) or overwrite its event text.
+            is_defensive = (
+                actor == defender and not mutual and not direct_project_clash
+            )
+            if actor == defender and defender not in by_actor:
+                action_text = _DEFENSE_ACTION
+            elif is_defensive:
+                action_text = f"defend against {attacker}"
+            else:
+                action_text = by_actor[actor]["action"]
             outcomes_list.append({
                 "actor": actor,
-                "action": by_actor[actor]["action"] if actor in by_actor
-                          else _DEFENSE_ACTION,
+                "action": action_text,
                 "roll": own["roll"],
                 "bonus": own["bonus"],
                 "penalty": own["penalty"],
                 "total": own["total"],
                 "dc": None,
                 "contested": True,
-                "defensive": inactive,
+                "defensive": is_defensive,
                 "vs": defender if actor is attacker else attacker,
                 "success": won,
                 "margin": own["total"] - other["total"],

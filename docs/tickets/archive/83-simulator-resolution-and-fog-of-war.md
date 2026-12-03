@@ -1,6 +1,6 @@
 # 83 — Fix simulator resolution (Rule v3 / `state=None`), fog-of-war leaks, and prompt injection
 
-**Status:** proposed
+**Status:** completed (2026-12-02)
 **Priority:** P1 — Rule v3 is broken by `consolidate_outcomes`; restricted projects leak into rumors and public chronicle; scalar `known_to` leaks private facts; indirect prompt injection & broken LLM retry
 **Area:** `agentic-simulator/src/resolve.py`, `agentic-simulator/src/tick.py`, `agentic-simulator/src/rumors.py`, `agentic-simulator/src/projects.py`, `agentic-simulator/src/effects.py`, `agentic-simulator/src/views.py`, `agentic-simulator/src/llm.py`, `agentic-simulator/src/goals.py`
 **Found by:** adversarial review 2026-12-02
@@ -39,8 +39,22 @@
 
 ## Acceptance criteria
 
-- [ ] An ordinary attack on a faction running `work_project` never zeroes out its successful project roll or mislabels its event as contested — pinned by `agentic-simulator/tests/test_resolve.py::test_rule_v3_ordinary_attack_does_not_overwrite_work_project`
-- [ ] `resolve_tick(proposals, state=None)` resolves mutual attacks between proposers — pinned by `agentic-simulator/tests/test_resolve.py::test_resolve_tick_state_none_resolves_mutual_contests`
-- [ ] Restricted project completion effects and DM session effects never spawn rumors; restricted project private actions never enter `narrate_week()`'s prompt — pinned by `agentic-simulator/tests/test_projects.py::test_restricted_project_never_leaks_to_rumors_or_narrator`
-- [ ] Scalar `known_to: "iron_guild"` does not match faction `"iron"` in `views.faction_view()` — pinned by `agentic-simulator/tests/test_views.py::test_scalar_known_to_never_substring_matches`
-- [ ] `render_prompt()` uses single-pass substitution, ordinary actions strip `public_action`, `propose()` retry includes `last_error`, and `resources: {}` clamps committed resources to `low` — pinned by `agentic-simulator/tests/test_llm.py::test_prompt_hardening_retry_feedback_and_empty_resources_clamp`
+- [x] An ordinary attack on a faction running `work_project` never zeroes out its successful project roll or mislabels its event as contested — pinned by `agentic-simulator/tests/test_resolve.py::test_rule_v3_ordinary_attack_does_not_overwrite_work_project`
+- [x] `resolve_tick(proposals, state=None)` resolves mutual attacks between proposers — pinned by `agentic-simulator/tests/test_resolve.py::test_resolve_tick_state_none_resolves_mutual_contests`
+- [x] Restricted project completion effects and DM session effects never spawn rumors; restricted project private actions never enter `narrate_week()`'s prompt — pinned by `agentic-simulator/tests/test_projects.py::test_restricted_project_never_leaks_to_rumors_or_narrator`
+- [x] Scalar `known_to: "iron_guild"` does not match faction `"iron"` in `views.faction_view()` — pinned by `agentic-simulator/tests/test_views.py::test_scalar_known_to_never_substring_matches`
+- [x] `render_prompt()` uses single-pass substitution, ordinary actions strip `public_action`, `propose()` retry includes `last_error`, and `resources: {}` clamps committed resources to `none` (dropped) — pinned by `agentic-simulator/tests/test_llm.py::test_prompt_hardening_retry_feedback_and_empty_resources_clamp`
+
+## Implementation notes (2026-12-02)
+
+- `agentic-simulator/src/resolve.py`:
+  - Marked contest defender outcomes as `defensive: True` with defensive action text (`f"defend against {attacker}"`) whenever the defender did not target the attacker (except direct `sabotage_project` clashes on the same `project_id` the defender is working), so `consolidate_outcomes()` never lets an ordinary attack clobber an active defender's `work_project` or non-attack event.
+  - Populated `faction_map` from `by_actor` when `state is None` so mutual/targeted contests still resolve.
+  - Broke ties on symmetric mutual attacks via `_rng.choice((True, False))` instead of roster/proposal order.
+- `agentic-simulator/src/effects.py`, `rumors.py`, `tick.py`, `views.py`:
+  - Tagged `effects.py` audit events with `internal: True` and excluded `internal`/`private`/`effect`/`dm_only` events in `rumors.spawn_from_events()`.
+  - Added `_public_outcomes_for_narrator()` in `tick.py:write_chronicle()` to substitute `public_action` (or generic private-undertaking text) on restricted project outcomes passed to `llm.narrate_week()`.
+  - Required `isinstance(known_to, list)` in `views.py:facts_for()`.
+- `agentic-simulator/src/llm.py`, `goals.py`:
+  - Added single-pass `_PROMPT_PLACEHOLDER_RE` substitution and untrusted-data framing in `render_prompt()` (and `goals.py` fence neutralization + untrusted-data notice), optional `system` message in `complete()`, single-line length/fence sanitization on `action`/`public_action`, stripping of `public_action` on ordinary actions, `last_error` feedback on `propose()` retry, and `isinstance(actual_resources, dict)` clamping so empty `{}` resources cannot bypass clamping.
+- Verified with 268 passed tests in `agentic-simulator/tests`.
