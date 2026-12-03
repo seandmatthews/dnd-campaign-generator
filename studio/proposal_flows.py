@@ -63,8 +63,12 @@ def accept_locked(name: str, pid: str, *, auto: bool = False) -> dict:
     already holds, ticket 02). With auto=True the publication record
     carries "auto": true — the job itself is the approver. Idempotent,
     transactional, revision-validated, exactly like the manual accept."""
-    # a stable key for this exact accept: a repeat (double click, retry,
-    # restart) returns the recorded result instead of applying twice
+    # canonicalize name before hashing idempotency key so case/dot aliases
+    # never miss receipts or prior_tx (ticket 77)
+    try:
+        name = spine.canonical_name(name)
+    except spine.CampaignNotFound as e:
+        raise ProposalFlowError(404, str(e))
     key = hashlib.sha256(
         json.dumps(["accept-proposal", name, pid]).encode("utf-8")).hexdigest()
     _ensure_publishable(name)
@@ -80,9 +84,6 @@ def accept_locked(name: str, pid: str, *, auto: bool = False) -> dict:
                                      decided_note="status repaired from "
                                                   "the accept receipt")
             if b["manifest"].get("kind") == "session_changes":
-                # reconstruct the draft/decision bookkeeping too: the
-                # UI status is rebuilt from the receipt, never left
-                # half-finished by a crash between publish and repair
                 sessions.on_accepted(name, b["manifest"], b)
         except proposals.ProposalError:
             pass  # bundle gone or damaged: the receipt still answers
@@ -90,7 +91,8 @@ def accept_locked(name: str, pid: str, *, auto: bool = False) -> dict:
     try:
         bundle = proposals.load(name, pid)
     except proposals.ProposalError as e:
-        raise ProposalFlowError(404, str(e))
+        status = 404 if "no such proposal" in str(e).lower() else 422
+        raise ProposalFlowError(status, str(e))
     manifest = bundle["manifest"]
     if manifest.get("status") != "pending":
         raise ProposalFlowError(
@@ -103,16 +105,21 @@ def accept_locked(name: str, pid: str, *, auto: bool = False) -> dict:
         # by boot (receipt never written). The staged outcome IS the
         # original result — finish the bookkeeping and answer once.
         result = accept_result(manifest, bundle, prior_tx["transaction"])
-        publication.record_receipt(name, key, result)
-        proposals.set_status(name, pid, "accepted",
-                             decided_note="published via crash recovery")
         if manifest.get("kind") == "session_changes":
-            sessions.on_accepted(name, manifest, bundle)
+            result["draft_update"] = sessions.on_accepted(name, manifest,
+                                                          bundle)
+        publication.record_receipt(name, key, result)
+        try:
+            proposals.set_status(name, pid, "accepted",
+                                 decided_note="published via crash recovery")
+        except proposals.ProposalError as e:
+            _log.error("recovery accept of %s could not flip bundle status (%s)",
+                       pid, e)
+            result["status_flip_failed"] = str(e)
+        chron = manifest.get("chronicle") \
+            or chronicle_meta_from_texts(bundle.get("chronicles") or {})
         snap = _finalize(name, prior_tx["transaction"],
-                         accept_message(name, manifest, None))
-        # same re-record as the live path (ticket 28): _finalize prunes a
-        # committed transaction, so the receipt itself must carry the
-        # snapshot for the NEXT replay to answer with the same shape
+                         accept_message(name, manifest, chron))
         publication.record_receipt(name, key, {**result, "snapshot": snap})
         return {**result, "snapshot": snap, "idempotent": True}
     d = spine.campaign_dir(name)
@@ -123,10 +130,6 @@ def accept_locked(name: str, pid: str, *, auto: bool = False) -> dict:
         "text": bundle["state_text"],
     }]
     if manifest.get("kind") == "session_changes":
-        # the combined transaction: state after-image (effects already
-        # applied by the engine at prepare time) + the knowledge and
-        # disclosure after-images + the session decision record — one
-        # publication, one receipt, recover together
         extra = bundle.get("extra") or {}
         for key_, rel in (("knowledge", "simulation/knowledge.yaml"),
                           ("disclosure",
@@ -136,10 +139,18 @@ def accept_locked(name: str, pid: str, *, auto: bool = False) -> dict:
                     "path": rel,
                     "text": spine.dump_yaml(extra[key_]),
                 })
-        decision = extra.get("decision") or {}
+        session_id = str(manifest.get("session_id") or "").strip()
+        if not session_id:
+            raise ProposalFlowError(
+                422, f"proposal {pid} is missing session_id")
+        decision = extra.get("decision")
+        if decision is None:
+            decision = {}
+        if not isinstance(decision, dict):
+            raise ProposalFlowError(
+                422, f"proposal {pid}'s decision artifact is not a mapping")
         writes.append({
-            "path": f"sessions/{manifest.get('session_id')}"
-                    f"/decisions/{pid}.yaml",
+            "path": f"sessions/{session_id}/decisions/{pid}.yaml",
             "text": sessions.decision_text(decision),
         })
         chron = None
@@ -158,11 +169,28 @@ def accept_locked(name: str, pid: str, *, auto: bool = False) -> dict:
             "path": "lore/timeline.yaml",
             "text": timeline.dump(new_timeline),
         })
+        # Linkify chronicles IN MEMORY before publication so live bytes
+        # match the transaction's after-image and crash recovery never
+        # diverges (ticket 77).
+        entities = None
+        if bundle["chronicles"]:
+            try:
+                entities = spine.load_entities(name)
+            except Exception as e:  # noqa: BLE001 — advisory, never blocking
+                _log.warning("chronicle linkify skipped (entities unreadable): %s", e)
         for fn in bundle["chronicles"]:
             rel = f"simulation/chronicle/{fn}"
-            writes.append({"path": rel, "text": bundle["chronicles"][fn]})
-            base[rel] = publication.ABSENT  # create-only: a file that
-            # appeared in the meantime is an external edit -> conflict
+            ctext = bundle["chronicles"][fn]
+            if entities:
+                try:
+                    linked = links.linkify_markdown(ctext, entities)
+                    if linked != ctext:
+                        _log.info("linked lore names in chronicle/%s", fn)
+                        ctext = linked
+                except Exception as e:  # noqa: BLE001 — advisory, never blocking
+                    _log.warning("chronicle linkify skipped for %s: %s", fn, e)
+            writes.append({"path": rel, "text": ctext})
+            base[rel] = publication.ABSENT
         chron = manifest.get("chronicle") \
             or chronicle_meta_from_texts(bundle["chronicles"])
     try:
@@ -215,13 +243,6 @@ def accept_locked(name: str, pid: str, *, auto: bool = False) -> dict:
     msg = accept_message(name, manifest, chron)
     if auto:
         msg += " (auto-accepted)"
-    # vault stage 4 advisory decoration after publication, as before
-    for fn in bundle["chronicles"]:
-        try:
-            if links.linkify_chronicle(name, fn):
-                _log.info("linked lore names in chronicle/%s", fn)
-        except Exception as e:  # noqa: BLE001 — advisory, never blocking
-            _log.warning("chronicle linkify skipped for %s: %s", fn, e)
     snap = _finalize(name, pub["transaction"], msg)
     result["snapshot"] = snap
     # re-record the receipt WITH the snapshot (ticket 28): the record above

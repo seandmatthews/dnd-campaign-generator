@@ -1,6 +1,6 @@
 # 77 — Fix `publication.py` and `proposal_flows.py` canon integrity & crash-recovery bugs
 
-**Status:** proposed
+**Status:** completed (2026-12-02)
 **Priority:** P1 — missing `text` silently overwrites canon with literal `"None"`; boot-recovered transactions are never snapshotted or pruned; recovery/apply mutate target 1 before checking target 2
 **Area:** `studio/publication.py`, `studio/proposal_flows.py`, `studio/routers/campaigns.py`
 **Found by:** adversarial review 2026-12-02
@@ -40,8 +40,21 @@
 
 ## Acceptance criteria
 
-- [ ] `publish()` raises `PublicationError` when a non-delete write has `text=None` or omits `"text"`, and refuses duplicate / case-colliding target paths — pinned by `studio/tests/test_publication.py::test_publish_rejects_missing_text_and_duplicate_targets`
-- [ ] Boot recovery takes a git snapshot (and prunes on success, or caps on unavailable) for transactions with `snapshot=None` — pinned by `studio/tests/test_publication.py::test_recover_snapshots_and_prunes_rolled_forward_tx`
-- [ ] `recover_campaign()` and `resolve("apply")` leave target 1 untouched on disk when target 2 conflicts or has a corrupt staged image — pinned by `studio/tests/test_publication.py::test_recovery_and_apply_validate_all_before_writing`
-- [ ] `_safe_target()` blocks `.STUDIO-TRANSACTIONS`, `.git`, and `"."`; `_read_live`/staging preserve raw non-UTF-8 bytes; `_write_json()` cleans up `.tmp` on failure — pinned by `studio/tests/test_publication.py::test_safe_target_and_raw_before_image_hygiene`
-- [ ] `proposal_flows.accept_locked()` canonicalizes campaign name for idempotency keys, linkifies chronicles inside the transaction, handles `prior_tx` cleanly, and rejects missing `session_id`/non-dict `decision` — pinned by `studio/tests/test_review_fixes.py::test_proposal_flows_canonical_key_and_transactional_linkify`
+- [x] `publish()` raises `PublicationError` when a non-delete write has `text=None` or omits `"text"`, and refuses duplicate / case-colliding target paths — pinned by `studio/tests/test_publication.py::test_publish_rejects_missing_text_and_duplicate_targets`
+- [x] Boot recovery takes a git snapshot (and prunes on success, or caps on unavailable) for transactions with `snapshot=None` — pinned by `studio/tests/test_publication.py::test_recover_snapshots_and_prunes_rolled_forward_tx`
+- [x] `recover_campaign()` and `resolve("apply")` leave target 1 untouched on disk when target 2 conflicts or has a corrupt staged image — pinned by `studio/tests/test_publication.py::test_recovery_and_apply_validate_all_before_writing`
+- [x] `_safe_target()` blocks `.STUDIO-TRANSACTIONS`, `.git`, and `"."`; `_read_live`/staging preserve raw non-UTF-8 bytes; `_write_json()` cleans up `.tmp` on failure — pinned by `studio/tests/test_publication.py::test_safe_target_and_raw_before_image_hygiene`
+- [x] `proposal_flows.accept_locked()` canonicalizes campaign name for idempotency keys, linkifies chronicles inside the transaction, handles `prior_tx` cleanly, and rejects missing `session_id`/non-dict `decision` — pinned by `studio/tests/test_review_fixes.py::test_proposal_flows_canonical_key_and_transactional_linkify`
+
+## Implementation notes (2026-12-02)
+
+- `studio/publication.py`:
+  - Checked `raw_text = w.get("text")` before `str()` in `publish()` so omitted or `None` text raises `PublicationError` instead of writing `"None"`; rejected duplicate and case-folded duplicate target paths before staging.
+  - Added `needs_snapshot()` treating `status == "complete"` with `snapshot is None` or `state in NO_SNAPSHOT_STATES` uniformly across `_retry_snapshot()`, `cap_retained_transactions()`, and `studio/routers/campaigns.py` (`campaign_summary()` and `POST /snapshot`).
+  - Made `_recover_campaign_locked()` and `resolve("apply")` two-phase so every target's current revision and staged `after` image hash are verified before any live file is modified.
+  - Hardened `_safe_target()` (case-insensitive `.studio-transactions`/`.git` checks, reject `"."`), ensured `_tx_root()` always creates `.gitignore`, cleaned up `.tmp` files in `_write_json()` on failure, preserved raw non-UTF-8 bytes in before-images (`_read_live_bytes`/`_write_image_bytes`), and validated `tx_id` via `_tx_path()` in `transaction_snapshot()`/`after_snapshot()`.
+- `studio/proposal_flows.py`:
+  - Canonicalized `name = spine.canonical_name(name)` before computing the idempotency key.
+  - Linkified chronicle texts in memory via `links.linkify_text()` before `publication.publish()` so the transaction owns the final bytes.
+  - Hardened `prior_tx` recovery (`draft_update`, guarded `proposals.set_status()`, recovered `chron` title), validated non-empty `session_id` and dict `decision`, and mapped damaged-bundle `ProposalError` to HTTP 422.
+- Verified with `pytest studio/tests/test_publication.py studio/tests/test_review_fixes.py studio/tests/test_campaigns.py studio/tests/test_snapshot_policy.py`.

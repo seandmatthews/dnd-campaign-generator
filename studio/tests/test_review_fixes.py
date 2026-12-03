@@ -637,3 +637,71 @@ def test_cycle_finding_names_only_the_cycle(tmp_spine_root):
     assert cycle_findings, "the A<->B cycle must be reported"
     members = cycle_findings[0]["message"].split("through: ")[1].split(", ")
     assert set(members) == {"a", "b"}, cycle_findings[0]["message"]
+
+
+def test_proposal_flows_canonical_key_and_transactional_linkify(
+        client, tmp_spine_root, monkeypatch):
+    """Ticket 77: accept_locked canonicalizes campaign name in idempotency key,
+    linkifies chronicles inside the transaction (matching after-image), and
+    rejects session_changes missing session_id or non-dict decision."""
+    import canon
+    import proposal_flows
+    import proposals
+    import publication
+    import spine
+    import yaml
+
+    monkeypatch.setattr(canon, "AVAILABLE", False)
+    d = tmp_spine_root / "testvale"
+    state_path = d / "simulation" / "state.yaml"
+    state_text = state_path.read_text(encoding="utf-8")
+    base_rev = publication.file_revision(state_path)
+    tl_rev = publication.file_revision(d / "lore" / "timeline.yaml")
+
+    pid = proposals.create(
+        "testvale",
+        base_week=3, proposed_week=4,
+        base_revisions={"simulation/state.yaml": base_rev,
+                        "lore/timeline.yaml": tl_rev},
+        input_set_revisions={},
+        artifacts={
+            "state": state_text,
+            "chronicles": {
+                "0004-alweric.md": "# Week 4 — Alweric\n\nAlweric Tealeaf arrived.\n"
+            },
+            "entries": [],
+        },
+        run_record={}, before_state=yaml.safe_load(state_text) or {},
+    )
+    res = proposal_flows.accept("testvale", pid)
+    assert res["accepted"] == pid
+    chron = (d / "simulation" / "chronicle" / "0004-alweric.md").read_text(
+        encoding="utf-8")
+    assert "[[Alweric Tealeaf]]" in chron
+    # Transaction after-image matches live linkified bytes (canon.AVAILABLE=False
+    # retained the tx dir so we can verify directly)
+    tx_after = (d / publication.TX_DIR_NAME / res["transaction"] / "after" /
+                "simulation" / "chronicle" / "0004-alweric.md")
+    assert tx_after.read_text(encoding="utf-8") == chron
+
+    # Replaying under case alias on Windows hits the same canonical receipt
+    if (tmp_spine_root / "TESTVALE").exists():
+        res2 = proposal_flows.accept("TESTVALE", pid)
+        assert res2.get("idempotent") is True
+        assert res2["transaction"] == res["transaction"]
+
+    # Missing session_id on session_changes -> 422
+    pid_bad = proposals.create(
+        "testvale",
+        kind="session_changes",
+        base_week=3, proposed_week=3,
+        base_revisions={"simulation/state.yaml": publication.file_revision(state_path)},
+        input_set_revisions={},
+        artifacts={"state": state_text, "chronicles": {}, "entries": []},
+        run_record={}, before_state=yaml.safe_load(state_text) or {},
+        extra_artifacts={"decision": "not-a-dict\n"},
+    )
+    import pytest
+    with pytest.raises(proposal_flows.ProposalFlowError) as ei:
+        proposal_flows.accept("testvale", pid_bad)
+    assert ei.value.status == 422

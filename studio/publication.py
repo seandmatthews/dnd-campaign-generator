@@ -212,9 +212,15 @@ def _safe_target(campaign_root: Path, rel: str) -> Path:
     except ValueError:
         raise PublicationError(
             f"publication target escapes the campaign: {rel!r}")
-    if inside.split("/", 1)[0] == TX_DIR_NAME:
+    if not inside or inside == ".":
+        raise PublicationError(f"unsafe publication target: {rel!r}")
+    segs = [s.rstrip(" .").lower() for s in inside.split("/")]
+    if TX_DIR_NAME.lower() in segs:
         raise PublicationError(
             f"publication target is inside the transaction area: {rel!r}")
+    if ".git" in segs:
+        raise PublicationError(
+            f"publication target is inside .git: {rel!r}")
     # rebuilt on the RESOLVED root: the raw campaign root can carry a form
     # that resolve() rewrites (a subst drive, an 8.3 shortname — CI's
     # RUNNER~1 tmp caught this), and a later target.relative_to(root-
@@ -227,11 +233,12 @@ def _safe_target(campaign_root: Path, rel: str) -> Path:
 
 def _tx_root(campaign_dir: Path) -> Path:
     root = campaign_dir / TX_DIR_NAME
-    if not root.is_dir():
-        root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)
+    gi = root / ".gitignore"
+    if not gi.is_file():
         # keep recovery payloads out of canon snapshots: git add -A -- <campaign>
         # would otherwise commit before/after images and churn the history
-        (root / ".gitignore").write_text("*\n", encoding="utf-8")
+        gi.write_text("*\n", encoding="utf-8")
     return root
 
 
@@ -254,9 +261,13 @@ def _write_json(path: Path, doc: dict) -> None:
                                 prefix=path.name + ".", suffix=".tmp")
     os.close(fd)
     tmp = Path(name)
-    tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False),
-                   encoding="utf-8")
-    _replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False),
+                       encoding="utf-8")
+        _replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _replace(tmp: Path, path: Path) -> None:
@@ -266,13 +277,18 @@ def _replace(tmp: Path, path: Path) -> None:
     spine._replace_with_retry(tmp, path)
 
 
+def _write_image_bytes(tx_dir: Path, kind: str, rel: str, data: bytes) -> None:
+    """Write raw bytes for a before/after image without any text transcoding."""
+    path = tx_dir / kind / Path(*rel.split("/"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
 def _write_image(tx_dir: Path, kind: str, rel: str, text: str) -> None:
     """One before/after image under tx_dir/kind/<rel> (posix rel path).
     Bytes, not text mode: the stored image must be byte-identical to what
     the live write produces."""
-    path = tx_dir / kind / Path(*rel.split("/"))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(text.encode("utf-8"))
+    _write_image_bytes(tx_dir, kind, rel, text.encode("utf-8"))
 
 
 def _read_image(tx_dir: Path, kind: str, rel: str) -> str:
@@ -417,15 +433,25 @@ def publish(name: str, writes: list[dict], *, operation: str,
     ensure_publishable(name)
 
     targets = []
+    seen_targets: dict[str, str] = {}
+    root_resolved = d.resolve()
     for w in writes or []:
         rel = str(w.get("path") or "")
         target = _safe_target(d, rel)
+        rel_posix = target.relative_to(root_resolved).as_posix()
+        key_low = rel_posix.lower()
+        if key_low in seen_targets:
+            raise PublicationError(
+                f"duplicate or case-colliding publication target: "
+                f"{seen_targets[key_low]!r} and {rel_posix!r}")
+        seen_targets[key_low] = rel_posix
         delete = bool(w.get("delete"))
-        text = None if delete else str(w.get("text"))
-        if not delete and text is None:
+        raw_text = None if delete else w.get("text")
+        if not delete and raw_text is None:
             raise PublicationError(f"write for {rel} carries no text")
+        text = None if delete else str(raw_text)
         targets.append({
-            "path": target.relative_to(d.resolve()).as_posix(),
+            "path": rel_posix,
             "delete": delete,
             "after": ABSENT if delete else revision_of_bytes(text or ""),
             "before": file_revision(target),
@@ -485,10 +511,10 @@ def publish(name: str, writes: list[dict], *, operation: str,
             if t["_text"] is not None:
                 _write_image(tx_dir, "after", t["path"], t["_text"])
             if t["before"] != ABSENT:
-                # preserve the before-image: recovery decisions and the DM's
-                # "what was here" both read the manifest's ground truth
-                _write_image(tx_dir, "before", t["path"],
-                             _read_live(d, t["path"]))
+                # preserve exact raw bytes of the before-image (never transcode
+                # non-UTF-8 files through latin-1 -> utf-8, ticket 77)
+                _write_image_bytes(tx_dir, "before", t["path"],
+                                   _read_live_bytes(d, t["path"]))
         manifest["staged"] = True
         _write_json(tx_dir / "manifest.json", manifest)
         # ---- staging done; from here the transaction WILL be applied ----
@@ -515,18 +541,35 @@ def publish(name: str, writes: list[dict], *, operation: str,
     return {"state": "published", "transaction": tx_id}
 
 
+def _read_live_bytes(d: Path, rel: str) -> bytes:
+    """Exact raw bytes of a live file (empty bytes if vanished)."""
+    p = d / Path(*rel.split("/"))
+    try:
+        return p.read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
 def _read_live(d: Path, rel: str) -> str:
     """The live file's exact bytes as text — no universal-newline folding,
     so a before-image round-trips like the after-image does."""
-    p = d / Path(*rel.split("/"))
-    try:
-        data = p.read_bytes()
-    except FileNotFoundError:
-        return ""
+    data = _read_live_bytes(d, rel)
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return data.decode("latin-1")
+
+
+def needs_snapshot(tx: dict) -> bool:
+    """True when a COMPLETE transaction has no successful git snapshot yet:
+    either snapshot is None (crashed after publish / rolled forward on boot)
+    or its snapshot state is in NO_SNAPSHOT_STATES (ticket 77)."""
+    if not isinstance(tx, dict) or tx.get("status") != "complete":
+        return False
+    snap = tx.get("snapshot")
+    if snap is None:
+        return True
+    return isinstance(snap, dict) and snap.get("state") in NO_SNAPSHOT_STATES
 
 
 # ----------------------------------------------------------------- recovery
@@ -599,6 +642,7 @@ def _recover_campaign_locked(name: str, root: Path, out: dict) -> dict:
             out["dropped"].append(tx_id)
             continue
         conflicts = []
+        plan = []  # (t, target, text_or_None) — validate ALL before writing ANY
         try:
             for t in m.get("targets") or []:
                 target = _safe_target(spine.campaign_dir(name), t["path"])
@@ -607,24 +651,23 @@ def _recover_campaign_locked(name: str, root: Path, out: dict) -> dict:
                     continue  # already applied (crash between replaces)
                 if current == t["before"]:
                     if t.get("delete"):
-                        _apply_delete(target)
+                        plan.append((t, target, None))
                     else:
                         text = _read_image(tx_dir, "after", t["path"])
-                        # the staged image must hash to the manifest's
-                        # after-revision BEFORE it may overwrite anything:
-                        # a corrupt image parks as a conflict instead of
-                        # writing bytes the transaction can never complete
-                        # over
                         if revision_of_bytes(text) != t["after"]:
                             conflicts.append(t["path"])
                             continue
-                        _apply_text(target, text)
+                        plan.append((t, target, text))
                 else:
                     conflicts.append(t["path"])
-                    continue
-                # completing requires the live bytes to BE the after-state
-                if file_revision(target) != t["after"]:
-                    conflicts.append(t["path"])
+            if not conflicts:
+                for t, target, text in plan:
+                    if t.get("delete"):
+                        _apply_delete(target)
+                    else:
+                        _apply_text(target, text)
+                    if file_revision(target) != t["after"]:
+                        conflicts.append(t["path"])
         except (PublicationError, OSError) as e:
             log.error("recovery of %s could not proceed (%s) — parked", tx_id, e)
             conflicts.append(f"(recovery error: {e})")
@@ -650,18 +693,18 @@ def _recover_campaign_locked(name: str, root: Path, out: dict) -> dict:
 
 
 def _retry_snapshot(name: str, tx_dir: Path, manifest: dict, out: dict) -> None:
-    """A completed transaction whose git snapshot failed keeps its payload
+    """A completed transaction whose git snapshot never ran (snapshot=None
+    after boot recovery/post-publish crash) or failed keeps its payload
     until history catches up; boot retries once."""
-    if not manifest.get("snapshot") \
-            or manifest["snapshot"].get("state") not in NO_SNAPSHOT_STATES:
+    if not needs_snapshot(manifest):
         return
     import canon  # deferred: canon imports spine only; avoids any cycle
     snap = canon.snapshot_result(
         name, str(manifest.get("operation") or "campaign publication")
         + " (snapshot retry)")
+    manifest["snapshot"] = snap
+    _write_json(tx_dir / "manifest.json", manifest)
     if snap["state"] in SNAPSHOT_OK_STATES:
-        manifest["snapshot"] = snap
-        _write_json(tx_dir / "manifest.json", manifest)
         _prune(tx_dir)
         out["pruned"].append(manifest.get("transaction"))
 
@@ -690,19 +733,26 @@ def resolve(name: str, tx_id: str, resolution: str) -> dict:
     if resolution != "apply":
         raise PublicationError(
             f"resolution must be 'apply' or 'discard', got {resolution!r}")
+    # Phase 1: validate EVERY target and staged image hash BEFORE touching
+    # live bytes (ticket 77)
+    plan = []
     for t in m.get("targets") or []:
         target = _safe_target(d, t["path"])
         if t.get("delete"):
-            _apply_delete(target)
+            plan.append((t, target, None))
         else:
-            # same gate as recovery: a staged image that does not hash to
-            # the manifest's after-revision never touches the live bytes
             text = _read_image(tx_dir, "after", t["path"])
             if revision_of_bytes(text) != t["after"]:
                 raise PublicationError(
                     f"staged image for {t['path']} does not match the "
                     "manifest — the transaction cannot be applied; discard "
                     "it to keep the live bytes")
+            plan.append((t, target, text))
+    # Phase 2: apply and verify
+    for t, target, text in plan:
+        if t.get("delete"):
+            _apply_delete(target)
+        else:
             _apply_text(target, text)
         current = file_revision(target)
         if current != t["after"]:
@@ -752,9 +802,7 @@ def cap_retained_transactions(campaign_dir: Path) -> list:
         if not tx_dir.is_dir() or tx_dir.name == "receipts":
             continue
         m = _load_manifest(tx_dir)
-        snap = m.get("snapshot")
-        if (m.get("status") == "complete" and isinstance(snap, dict)
-                and snap.get("state") in NO_SNAPSHOT_STATES):
+        if needs_snapshot(m):
             candidates.append(tx_dir)
     candidates.sort(key=lambda p: p.name, reverse=True)
     pruned = []
@@ -843,7 +891,11 @@ def transaction_snapshot(name: str, tx_id: str | None) -> dict | None:
     answer with the same snapshot field the live path returned."""
     if not tx_id:
         return None
-    m = _load_manifest(spine.campaign_dir(name) / TX_DIR_NAME / tx_id)
+    try:
+        tx_dir = _tx_path(spine.campaign_dir(name), tx_id)
+    except (PublicationError, spine.CampaignNotFound):
+        return None
+    m = _load_manifest(tx_dir)
     snap = m.get("snapshot") if isinstance(m, dict) else None
     return snap if isinstance(snap, dict) else None
 
@@ -857,7 +909,10 @@ def after_snapshot(name: str, tx_id: str | None, snap: dict) -> None:
     if not tx_id:
         return
     d = spine.campaign_dir(name)
-    tx_dir = d / TX_DIR_NAME / tx_id
+    try:
+        tx_dir = _tx_path(d, tx_id)
+    except PublicationError:
+        return
     if not tx_dir.is_dir():
         return
     m = _load_manifest(tx_dir)

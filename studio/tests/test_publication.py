@@ -443,10 +443,10 @@ def _retained_tx(root, tx_id, status="complete", snap_state="unavailable"):
 
 def test_cap_prunes_oldest_non_ok_transactions_and_spares_live_state(
         tmp_spine_root):
-    """Ticket 58: retained payloads (complete + failed/unavailable snapshot)
-    are bounded to the newest TX_PAYLOAD_CAP, oldest first — while open and
-    conflict-parked transactions are live recovery state and never pruned,
-    and a legacy snapshot-less manifest is not the cap's business either."""
+    """Ticket 58 + 77: retained payloads (complete + failed/unavailable/None
+    snapshot) are bounded to the newest TX_PAYLOAD_CAP, oldest first — while
+    open and conflict-parked transactions are live recovery state and never
+    pruned."""
     d = tmp_spine_root / "testvale"
     n = publication.TX_PAYLOAD_CAP + 3
     ids = [f"20260101T0000{i:02d}-{i:04x}" for i in range(n)]
@@ -455,15 +455,17 @@ def test_cap_prunes_oldest_non_ok_transactions_and_spares_live_state(
                            status="open")
     conflict_tx = _retained_tx(tmp_spine_root, "20260101T000998-conf",
                                status="conflict")
-    legacy_tx = _retained_tx(tmp_spine_root, "20260101T000001-legacy",
-                             snap_state=None)
+    null_snap_tx = _retained_tx(tmp_spine_root, "20260101T000001-nullsnap",
+                                snap_state=None)
 
     pruned = publication.cap_retained_transactions(d)
-    assert sorted(pruned) == sorted(ids[:3]), "the OLDEST are pruned first"
+    assert sorted(pruned) == sorted(ids[:3] + ["20260101T000001-nullsnap"]), \
+        "the OLDEST pending-snapshot transactions (including snapshot=None) are pruned first"
     assert all(p.exists() for p in kept[3:]), "the newest cap survive"
     assert not any(p.exists() for p in kept[:3])
-    assert open_tx.exists() and conflict_tx.exists() and legacy_tx.exists(), \
-        "open/conflict/legacy transactions are never the cap's to prune"
+    assert not null_snap_tx.exists()
+    assert open_tx.exists() and conflict_tx.exists(), \
+        "open/conflict transactions are never the cap's to prune"
 
 
 def test_gitless_publications_are_bounded_boot_caps_the_backlog(
@@ -828,17 +830,21 @@ def test_recovery_reproduces_staged_crlf_bytes_exactly(tmp_spine_root):
                 operation="crlf recovery")
         except RuntimeError:
             pass
+    open_tx = next(t for t in publication.transactions("testvale")
+                   if t["status"] == "open")
+    m = json.loads(
+        (tmp_spine_root / "testvale" / publication.TX_DIR_NAME
+         / open_tx["transaction"] / "manifest.json").read_text(encoding="utf-8"))
+    expected_after = m["targets"][0]["after"]
     out = publication.recover_campaign("testvale")
     assert out["recovered"] and not out["conflicts"], out
     target = tmp_spine_root / "testvale" / "lore" / "crlf-entry.yaml"
     assert target.read_bytes() == staged.encode("utf-8"), \
         "recovery must reproduce the staged bytes exactly, CRLF included"
-    # and "complete" means it: the live file hashes to the manifest's after
-    m = json.loads(
-        (tmp_spine_root / "testvale" / publication.TX_DIR_NAME
-         / out["recovered"][0] / "manifest.json").read_text(encoding="utf-8"))
-    assert m["status"] == "complete"
-    assert publication.file_revision(target) == m["targets"][0]["after"]
+    # and "complete" means it: the live file hashes to the manifest's after,
+    # and recovery snapshotted + pruned the rolled-forward transaction.
+    assert publication.file_revision(target) == expected_after
+    assert not publication.transactions("testvale")
 
 
 def test_recovery_parks_a_corrupt_staged_image_instead_of_completing(
@@ -942,3 +948,127 @@ def test_tx_path_rejects_colon_and_nul(tmp_path):
             publication._tx_path(tmp_path, bad)
     assert not spine.valid_page_name(".hidden")
     assert spine.valid_page_name("Alweric Tealeaf")
+
+
+# ------------------------------------------- ticket 77: transaction integrity
+
+
+def test_publish_rejects_missing_text_and_duplicate_targets(tmp_spine_root):
+    """Ticket 77: missing/None text raises PublicationError (never writes
+    literal 'None'); duplicate or case-colliding targets are refused."""
+    import pytest
+    import publication
+
+    for bad_write in ({"path": "lore/timeline.yaml"},
+                      {"path": "lore/timeline.yaml", "text": None}):
+        with pytest.raises(publication.PublicationError, match="carries no text"):
+            publication.publish("testvale", [bad_write], operation="bad")
+
+    with pytest.raises(publication.PublicationError, match="duplicate"):
+        publication.publish(
+            "testvale",
+            [{"path": "lore/entities/Foo.md", "text": "v1"},
+             {"path": "lore/entities/foo.md", "text": "v2"}],
+            operation="dup")
+
+
+def test_recover_snapshots_and_prunes_rolled_forward_tx(tmp_spine_root,
+                                                        monkeypatch):
+    """Ticket 77: a rolled-forward transaction (manifest['snapshot'] == None)
+    is snapshotted and pruned during recover_campaign() instead of leaking
+    uncommitted canon and staging directories forever."""
+    import canon
+    import publication
+
+    monkeypatch.setattr(canon, "AVAILABLE", True)
+    d = tmp_spine_root / "testvale"
+    tx = publication.publish(
+        "testvale",
+        [{"path": "lore/entities/Recovered.md", "text": "hello\n"}],
+        operation="recover-snap")
+    tx_id = tx["transaction"]
+    # Simulate crash mid-apply: revert live file and reopen manifest
+    (d / "lore" / "entities" / "Recovered.md").unlink()
+    mpath = d / publication.TX_DIR_NAME / tx_id / "manifest.json"
+    m = json.loads(mpath.read_text(encoding="utf-8"))
+    m["status"] = "open"
+    m["snapshot"] = None
+    mpath.write_text(json.dumps(m), encoding="utf-8")
+
+    rec = publication.recover_campaign("testvale")
+    assert tx_id in rec["recovered"]
+    assert tx_id in rec["pruned"], "rolled-forward tx must snapshot and prune"
+    assert not (d / publication.TX_DIR_NAME / tx_id).exists()
+
+
+def test_recovery_and_apply_validate_all_before_writing(tmp_spine_root):
+    """Ticket 77: if target 2 conflicts or has a corrupted staged after-image,
+    neither recover_campaign() nor resolve('apply') mutates target 1 on disk."""
+    import pytest
+    import publication
+
+    d = tmp_spine_root / "testvale"
+    f1 = d / "lore" / "entities" / "One.md"
+    f2 = d / "lore" / "entities" / "Two.md"
+    f1.write_text("before-1\n", encoding="utf-8")
+    f2.write_text("before-2\n", encoding="utf-8")
+
+    tx = publication.publish(
+        "testvale",
+        [{"path": "lore/entities/One.md", "text": "after-1\n"},
+         {"path": "lore/entities/Two.md", "text": "after-2\n"}],
+        operation="two-file")
+    tx_id = tx["transaction"]
+    # Simulate crash BEFORE any live replace + external edit on f2
+    f1.write_text("before-1\n", encoding="utf-8")
+    f2.write_text("external-edit-2\n", encoding="utf-8")
+    mpath = d / publication.TX_DIR_NAME / tx_id / "manifest.json"
+    m = json.loads(mpath.read_text(encoding="utf-8"))
+    m["status"] = "open"
+    mpath.write_text(json.dumps(m), encoding="utf-8")
+
+    rec = publication.recover_campaign("testvale")
+    assert tx_id in rec["conflicts"]
+    assert f1.read_text(encoding="utf-8") == "before-1\n", \
+        "target 1 must stay untouched when target 2 conflicts"
+
+    # Now corrupt staged after-image for f2 and call resolve('apply'):
+    # target 1 must STILL remain untouched!
+    (d / publication.TX_DIR_NAME / tx_id / "after" / "lore" / "entities" /
+     "Two.md").write_text("CORRUPTED\n", encoding="utf-8")
+    with pytest.raises(publication.PublicationError):
+        publication.resolve("testvale", tx_id, "apply")
+    assert f1.read_text(encoding="utf-8") == "before-1\n", \
+        "resolve('apply') must validate target 2 before writing target 1"
+
+
+def test_safe_target_and_raw_before_image_hygiene(tmp_spine_root, monkeypatch):
+    """Ticket 77: _safe_target blocks .STUDIO-TRANSACTIONS, .git, and '.';
+    before-images preserve raw non-UTF-8 bytes; _write_json cleans up .tmp."""
+    import pytest
+    import publication
+
+    d = tmp_spine_root / "testvale"
+    for bad in (".STUDIO-TRANSACTIONS/evil.json", ".git/config",
+                "sub/.git./HEAD", "."):
+        with pytest.raises(publication.PublicationError):
+            publication._safe_target(d, bad)
+
+    # Raw non-UTF-8 bytes in live file stay byte-identical in before-image
+    raw_file = d / "lore" / "raw.bin"
+    raw_bytes = b"\x80\xff\xfe\r\n"
+    raw_file.write_bytes(raw_bytes)
+    tx = publication.publish(
+        "testvale", [{"path": "lore/raw.bin", "text": "clean\n"}],
+        operation="raw-before")
+    before_img = (d / publication.TX_DIR_NAME / tx["transaction"] /
+                  "before" / "lore" / "raw.bin")
+    assert before_img.read_bytes() == raw_bytes
+
+    # _write_json removes temp file if replace fails
+    target_json = d / publication.TX_DIR_NAME / "fail.json"
+    monkeypatch.setattr(publication, "_replace",
+                        lambda tmp, p: (_ for _ in ()).throw(OSError("boom")))
+    with pytest.raises(OSError):
+        publication._write_json(target_json, {"a": 1})
+    assert not list((d / publication.TX_DIR_NAME).glob("fail.json.*.tmp"))

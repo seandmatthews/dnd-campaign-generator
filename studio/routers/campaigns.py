@@ -51,10 +51,7 @@ def campaign_summary(name: str):
     # banner instead of presenting a half-recovered campaign as canonical
     txs = publication.transactions(name)
     if any(t["status"] == "conflict" for t in txs) \
-            or any(t["status"] == "complete"
-                   and (t.get("snapshot") or {}).get("state") in
-                   publication.NO_SNAPSHOT_STATES
-                   for t in txs):
+            or any(publication.needs_snapshot(t) for t in txs):
         out["publication"] = {"transactions": txs}
     return out
 
@@ -82,8 +79,7 @@ def snapshot_retry(name: str):
     with campaign_lock_nowait(name, "retrying the snapshot"):
         snap = canon.snapshot_result(name, f"campaign/{name}: snapshot retry")
         for t in publication.transactions(name):
-            if t["status"] == "complete" and (t.get("snapshot") or {}).get(
-                    "state") in publication.NO_SNAPSHOT_STATES:
+            if publication.needs_snapshot(t):
                 publication.after_snapshot(name, t["transaction"], snap)
     return {"snapshot": snap}
 
