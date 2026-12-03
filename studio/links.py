@@ -229,7 +229,7 @@ def _build_index(campaign: Path) -> dict:
                 # Only that one direction is silenced: map-vs-map (a city
                 # note and a site note sharing a slug) and map-vs-chronicle
                 # are real ambiguities and stay findings.
-                if (p["source"] == "map") != (resolve[k]["source"] == "map"):
+                if {p["source"], resolve[k]["source"]} == {"map", "entity"}:
                     continue
                 claiming.setdefault(k, {resolve[k]["file"]}).add(p["file"])
                 continue  # first page wins resolution; the collision is a finding
@@ -322,6 +322,63 @@ def missing_page_targets(name: str) -> list:
 # ------------------------------------------------------- chronicle linkify
 
 _SKIP_LINE_RE = re.compile(r"^\s*(#|\|)")
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_INLINE_CODE_RE = re.compile(r"(`+)(?!`).*?\1")
+
+
+def _protected_spans(text: str) -> list[tuple[int, int]]:
+    """Byte/char intervals where linkify_markdown must NEVER insert [[...]]:
+    YAML frontmatter, fenced code blocks (including ```statblock), inline code
+    spans, headings, and table rows."""
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    fm = _FRONTMATTER_RE.match(text)
+    if fm:
+        spans.append((0, fm.end()))
+        pos = fm.end()
+
+    lines = text[pos:].splitlines(keepends=True)
+    in_fence_char = ""
+    in_fence_len = 0
+    fence_start = 0
+    cur = pos
+    for line in lines:
+        nxt = cur + len(line)
+        if in_fence_char:
+            close_m = re.match(
+                rf"^[ \t]*{re.escape(in_fence_char)}{{{in_fence_len},}}[ \t]*\r?\n?\Z",
+                line)
+            if close_m:
+                spans.append((fence_start, nxt))
+                in_fence_char = ""
+                in_fence_len = 0
+            cur = nxt
+            continue
+        open_m = _FENCE_OPEN_RE.match(line)
+        if open_m:
+            tok = open_m.group(1)
+            in_fence_char = tok[0]
+            in_fence_len = len(tok)
+            fence_start = cur
+            cur = nxt
+            continue
+        if _SKIP_LINE_RE.match(line):
+            spans.append((cur, nxt))
+        else:
+            for cm in _INLINE_CODE_RE.finditer(line):
+                spans.append((cur + cm.start(), cur + cm.end()))
+        cur = nxt
+    if in_fence_char:
+        spans.append((fence_start, len(text)))
+    return spans
+
+
+def _in_protected(spans: list[tuple[int, int]], start: int, end: int) -> bool:
+    for a, b in spans:
+        if start < b and end > a:
+            return True
+    return False
 
 
 def linkify_markdown(text: str, entities) -> str:
@@ -329,8 +386,9 @@ def linkify_markdown(text: str, entities) -> str:
     (vault stage 4: chronicles linkified on write). Longest names first so
     "House Ferrand" wins over "Ferrand"; the matched text rides as the
     display, since the resolver normalizes case/articles/possessives.
-    Headings and table rows are skipped (roll tables stay clean), and text
-    inside an existing [[link]] is never touched."""
+    YAML frontmatter, fenced code blocks (including ```statblock), inline
+    code spans, headings, and table rows are skipped, and text inside an
+    existing [[link]] is never touched."""
     candidates = []
     for e in entities:
         for form in [str(e.get("name") or "")] + \
@@ -342,18 +400,19 @@ def linkify_markdown(text: str, entities) -> str:
     if not candidates:
         return text
 
+    spans = _protected_spans(text)
     for form in candidates:
         pattern = re.compile(
             r"\b" + re.escape(form).replace(r"\ ", r"\s+") + r"\b",
             re.IGNORECASE)
         for m in pattern.finditer(text):
-            line_start = text.rfind("\n", 0, m.start()) + 1
-            if _SKIP_LINE_RE.match(text[line_start:]):
-                continue  # heading or table row — try the next occurrence
+            if _in_protected(spans, m.start(), m.end()):
+                continue  # frontmatter, fence, inline code, heading, or table
             before = text[:m.start()]
             if before.count("[[") > before.count("]]"):
                 break  # already linked once — one link per name per file
             text = text[:m.start()] + "[[" + m.group(0) + "]]" + text[m.end():]
+            spans = _protected_spans(text)
             break
     return text
 

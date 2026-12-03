@@ -665,7 +665,14 @@ def skipped_campaign_folders() -> list:
 
 
 def load_campaign_yaml(name: str) -> dict:
-    return _safe_load(require_campaign(name) / "campaign.yaml") or {}
+    doc = _safe_load(require_campaign(name) / "campaign.yaml")
+    if doc is None:
+        return {}
+    if not isinstance(doc, dict):
+        raise CampaignFileError(
+            "campaign.yaml must be a YAML mapping, not "
+            f"{type(doc).__name__}")
+    return doc
 
 
 def campaign_system(ydoc) -> "str | None":
@@ -686,7 +693,13 @@ def campaign_system(ydoc) -> "str | None":
 
 def load_geography(name: str) -> dict:
     geo = _safe_load(campaign_dir(name) / "world" / "geography.yaml")
-    return geo or {}
+    if geo is None:
+        return {}
+    if not isinstance(geo, dict):
+        raise CampaignFileError(
+            "world/geography.yaml must be a YAML mapping, not "
+            f"{type(geo).__name__}")
+    return geo
 
 
 def world_source(name: str):
@@ -891,9 +904,14 @@ def apply_statblock_fence(page_text: str, fence: str) -> str:
     text bytes verbatim, so CRLF stays CRLF."""
     fence = (fence or "").replace("\r\n", "\n").replace("\r", "\n")
     fence = fence.strip("\n")
+    fence_lines = fence.split("\n")
     if not fence.startswith("```statblock"):
         raise CampaignError(
             "a statblock fence must start with a ```statblock line")
+    if len(fence_lines) < 2 or not re.fullmatch(r"[ \t]*```[ \t]*",
+                                                 fence_lines[-1]):
+        raise CampaignError(
+            "a statblock fence must end with a closing ``` line")
     nl = ("\r\n" if page_text.count("\r\n")
           > page_text.count("\n") - page_text.count("\r\n") else "\n")
     block = nl.join(fence.split("\n")) + nl
@@ -979,20 +997,28 @@ def migrate_entities_yaml_to_pages(name: str):
     # and "the Reliquary" are the same file — the second needs the suffix
     used = {p.name.casefold()
             for p in pages_dir.glob("*.md")} if pages_dir.is_dir() else set()
-    written = 0
-    for e in entities:
+    # Pre-validate and plan every output filename BEFORE writing any page so
+    # an invalid/reserved slug cannot leave a partial migration behind.
+    planned: list[tuple[str, dict, str]] = []
+    for idx, e in enumerate(entities, start=1):
         if not e["name"]:
             continue
         try:
             filename = entity_page_filename(e["name"])
         except CampaignError:
-            filename = slugify(e["name"]) + ".md"  # hostile stem: slug it
+            slug = slugify(e["name"])
+            if not slug or windows_hostile_stem(slug):
+                slug = f"entity-{idx}"
+            filename = entity_page_filename(slug)
         while filename.casefold() in used:
             filename = f"{filename[:-3]} (2).md"
         used.add(filename.casefold())
         meta = {"id": e["id"], "kind": e["kind"], "name": e["name"],
                 "aliases": e["aliases"]}
-        write_entity_page(name, filename[:-3], meta, e["note"])
+        planned.append((filename[:-3], meta, e["note"]))
+    written = 0
+    for stem, meta, note in planned:
+        write_entity_page(name, stem, meta, note)
         written += 1
     yaml_path.unlink()
     return written

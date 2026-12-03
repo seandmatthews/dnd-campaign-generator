@@ -280,3 +280,32 @@ def test_boot_banner_fires_on_legacy_dirs(tmp_path, monkeypatch, caplog):
     # nothing migrated itself
     assert (tmp_path / "campaigns").is_dir()
     assert not (tmp_path / "campaign-data" / "campaigns").exists()
+
+
+def test_migrate_refuses_cand_new_collision(tmp_path, monkeypatch):
+    """Ticket 82: doctor.migrate_data_root() refuses when a destination file
+    already exists under cand_new (scratch/map-candidates) — moving nothing
+    and reporting via `out`."""
+    _fabricate_legacy_tree(tmp_path)
+    monkeypatch.setattr(doctor, "_git_tracked_candidates", lambda _p: set())
+    data_root = tmp_path / "campaign-data"
+    existing = data_root / "scratch" / "map-candidates" / "world-scratch.yaml"
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_text("existing: keep-me\n", encoding="utf-8")
+
+    # Add a matching untracked scratch candidate in the legacy dir
+    cand_old = tmp_path / "dnd-mapping" / "worlds" / "candidates"
+    cand_old.mkdir(parents=True, exist_ok=True)
+    (cand_old / "world-scratch.yaml").write_text("legacy: overwrite-attempt\n",
+                                                 encoding="utf-8")
+
+    lines = []
+    rc = doctor.migrate_data_root(parent=tmp_path, data_root=data_root,
+                                  out=lines.append)
+    assert rc == 1
+    assert any("REFUSED" in ln for ln in lines), lines
+    assert any("world-scratch.yaml" in ln for ln in lines), lines
+    # Existing target untouched and legacy dirs not moved
+    assert "keep-me" in existing.read_text(encoding="utf-8")
+    assert (tmp_path / "campaigns").is_dir()
+    assert not (data_root / "campaigns").exists()

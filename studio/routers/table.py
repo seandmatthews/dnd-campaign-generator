@@ -19,6 +19,7 @@ from the companion itself (`publish.py <campaign> version`).
 """
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,7 @@ STUDIO_DIR = Path(__file__).resolve().parents[1]
 
 PUBLISH_TIMEOUT_S = 120
 PLUGIN_ID = "atlas-vtt"
+_PACK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def _looks_companion(p: Path) -> bool:
@@ -135,7 +137,12 @@ def post_publish_presets(name: str, body: PublishBody | None = None):
                    "the studio — the manual steps in ATLAS.md are the "
                    "always-true path (drag the preset, or install it via "
                    "the companion repo on a dev machine)")
-    pack = (body.pack if body else None) or "icrpg"
+    pack = ((body.pack if body else None) or "icrpg").strip()
+    if not _PACK_RE.fullmatch(pack):
+        raise HTTPException(
+            status_code=422,
+            detail=f"invalid pack name {pack!r} — use letters, digits, "
+                   "dots, underscores, or hyphens (must not start with '-')")
     cmd = [sys.executable, str(home / "src" / "avtt" / "publish.py"),
            str(d), "presets", "--pack", pack]
     return _spawn_publisher(
@@ -172,6 +179,10 @@ def post_publish_scenes(name: str, body: ScenesBody | None = None):
            str(d), "scenes"]
     site = ((body.site if body else None) or "").strip()
     if site:
+        if site.startswith("-") or any(ord(ch) < 32 for ch in site) or len(site) > 120:
+            raise HTTPException(
+                status_code=422,
+                detail=f"invalid site name: {site!r}")
         cmd.append(f"--site={site}")
     return _spawn_publisher(
         name, home, cmd, "scene publish",

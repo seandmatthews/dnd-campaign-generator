@@ -49,7 +49,7 @@ class ObsidianConfigError(RuntimeError):
 def config_path() -> Path:
     """Where Obsidian keeps its vault list. OBSIDIAN_CONFIG overrides
     (tests; a portable install pointing at a chosen file)."""
-    override = os.environ.get("OBSIDIAN_CONFIG")
+    override = (os.environ.get("OBSIDIAN_CONFIG") or "").strip()
     if override:
         return Path(override)
     if os.name == "nt":
@@ -67,13 +67,18 @@ def _norm(p: str) -> str:
 
 def _load(cfg: Path) -> dict:
     """The parsed config, or {} when absent. A config that exists but is
-    not parseable JSON — or not a JSON object — is corrupt: refuse loudly
-    rather than clobber the user's vault list with a fresh one."""
+    not parseable JSON — or not a JSON object, or carries a non-object
+    'vaults' field — is corrupt: refuse loudly rather than clobber the
+    user's vault list with a fresh one."""
     try:
-        with open(cfg, encoding="utf-8") as f:
+        with open(cfg, encoding="utf-8-sig") as f:
             doc = json.load(f)
     except FileNotFoundError:
         return {}
+    except (OSError, UnicodeDecodeError) as e:
+        raise ObsidianConfigError(
+            f"{cfg} could not be read ({e}) — refusing to edit it; register "
+            "the folder by hand in Obsidian (Open folder as vault).") from e
     except json.JSONDecodeError as e:
         raise ObsidianConfigError(
             f"{cfg} is not valid JSON ({e.msg} at line {e.lineno}) — "
@@ -83,6 +88,12 @@ def _load(cfg: Path) -> dict:
         raise ObsidianConfigError(
             f"{cfg} is not a JSON object — refusing to edit it; register "
             "the folder by hand in Obsidian (Open folder as vault).")
+    if "vaults" in doc and doc["vaults"] is not None \
+            and not isinstance(doc["vaults"], dict):
+        raise ObsidianConfigError(
+            f"{cfg} has a non-object 'vaults' field — refusing to clobber "
+            "it; register the folder by hand in Obsidian (Open folder as "
+            "vault).")
     return doc
 
 
@@ -142,10 +153,13 @@ def register(path: str) -> dict:
     {"registered": True, "already": bool, "path": ..., "config": ...}.
     """
     cfg = config_path()
+    # Resolve symlinks so atomic replace updates the link target rather than
+    # unlinking/replacing the symlink itself.
+    target = cfg.resolve() if cfg.is_symlink() else cfg
     with _WRITE_LOCK:
-        doc = _load(cfg)
+        doc = _load(target)
         vaults = doc.get("vaults")
-        if not isinstance(vaults, dict):
+        if vaults is None:
             vaults = {}
         norm = _norm(path)
         hit = next((vid for vid, v in vaults.items()
@@ -154,14 +168,19 @@ def register(path: str) -> dict:
         if hit is not None:
             return {"registered": True, "already": True, "path": path,
                     "config": cfg}
-        if os.path.exists(cfg):
-            _backup(cfg)
-        vaults[secrets.token_hex(8)] = {
-            "path": path,
-            "ts": int(time.time() * 1000),
-            "open": False,
-        }
-        doc["vaults"] = vaults
-        spine.write_text_atomic(cfg, json.dumps(doc, indent=2))
+        try:
+            if os.path.exists(target):
+                _backup(target)
+            vaults[secrets.token_hex(8)] = {
+                "path": path,
+                "ts": int(time.time() * 1000),
+                "open": False,
+            }
+            doc["vaults"] = vaults
+            spine.write_text_atomic(target, json.dumps(doc, indent=2))
+        except OSError as e:
+            raise ObsidianConfigError(
+                f"could not update {cfg} ({e}) — register the folder by hand "
+                "in Obsidian (Open folder as vault).") from e
         return {"registered": True, "already": False, "path": path,
                 "config": cfg}

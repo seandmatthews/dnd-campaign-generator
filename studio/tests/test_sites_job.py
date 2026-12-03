@@ -272,3 +272,85 @@ def test_site_slug_collision_refuses_409(client, tmp_spine_root, monkeypatch):
     assert r.status_code == 202 and job["status"] == "done", job and job["error"]
     params = yaml.safe_load((dest / "params.yaml").read_text(encoding="utf-8"))
     assert params["kind"] == "camp"
+
+
+def test_site_seed_validation_and_in_lock_collision(
+        client, tmp_spine_root, monkeypatch):
+    """Ticket 82:
+    1. post_site rejects flag-like names, invalid/markdown seeds, and
+       post_city rejects flag-like burgs with 422.
+    2. post_site re-checks collisions inside the job, cleans stale engine_dir
+       artifacts, and stubs a place page when body.place is provided.
+    3. post_world_map snapshots canon when rendering world/map.svg.
+    """
+    import canon
+    import worldmap
+
+    install(tmp_spine_root, monkeypatch)
+
+    # 1. Option-injection / invalid seed / leading-dash name & burg -> 422
+    assert client.post(
+        "/api/campaign/testvale/maps/sites",
+        json={"kind": "camp", "name": "--evil-name"}).status_code == 422
+    assert client.post(
+        "/api/campaign/testvale/maps/sites",
+        json={"kind": "camp", "name": "Good Site",
+              "seed": "--flag-inject"}).status_code == 422
+    assert client.post(
+        "/api/campaign/testvale/maps/sites",
+        json={"kind": "camp", "name": "Good Site",
+              "seed": "123 [[Injected]]"}).status_code == 422
+    assert client.post(
+        "/api/campaign/testvale/maps/cities",
+        json={"burg": "--evil-burg"}).status_code == 422
+
+    # 2. Stale *.uvtt in engine_dir is cleaned before running, and body.place
+    # stubs a place page in lore/entities/
+    stale_dir = engines.map_sites_dir() / "Salt Ruins"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    (stale_dir / "000-stale.uvtt").write_text("stale", encoding="utf-8")
+
+    r = client.post(
+        "/api/campaign/testvale/maps/sites",
+        json={"kind": "dungeon", "name": "Salt Ruins", "seed": "42",
+              "place": "Salt Marsh"})
+    assert r.status_code == 202, r.text
+    job = wait_for_job(client, r.json()["job_id"])
+    assert job["status"] == "done", job["error"]
+    dest = tmp_spine_root / "testvale" / "maps" / "sites" / "salt-ruins"
+    assert not (dest / "000-stale.uvtt").exists()
+    assert (dest / "salt-ruins.uvtt").is_file()
+    assert (tmp_spine_root / "testvale" / "lore" / "entities"
+            / "Salt Marsh.md").is_file()
+
+    # In-lock collision check: if a conflicting site appears on disk AFTER
+    # submit-time check (e.g. from a queued job), the job refuses instead of
+    # overwriting
+    import routers.maps as rm
+    monkeypatch.setattr(rm, "_refuse_map_collision", lambda *a, **kw: None)
+    r_race = client.post(
+        "/api/campaign/testvale/maps/sites",
+        json={"kind": "cave", "name": "Salt Ruins"})
+    assert r_race.status_code == 202, r_race.text
+    job_race = wait_for_job(client, r_race.json()["job_id"])
+    assert job_race["status"] == "error"
+    assert "refusing to replace" in job_race["error"]
+    params = yaml.safe_load((dest / "params.yaml").read_text("utf-8"))
+    assert params["kind"] == "dungeon"
+
+    # 3. post_world_map resolves source inside the job and calls canon.snapshot
+    src_json = tmp_spine_root / "testvale" / "world" / "source.json"
+    src_json.parent.mkdir(parents=True, exist_ok=True)
+    src_json.write_text('{"info": {"seed": "1"}}', encoding="utf-8")
+    snaps = []
+    monkeypatch.setattr(
+        worldmap, "render_world_map",
+        lambda src, out: (out.write_text("<svg/>", encoding="utf-8"),
+                          {"mode": "stub"})[1])
+    monkeypatch.setattr(canon, "snapshot",
+                        lambda name, msg: snaps.append((name, msg)))
+    r_wm = client.post("/api/campaign/testvale/maps/world-map")
+    assert r_wm.status_code == 202, r_wm.text
+    job_wm = wait_for_job(client, r_wm.json()["job_id"])
+    assert job_wm["status"] == "done", job_wm["error"]
+    assert any(n == "testvale" and "world map" in m for n, m in snaps), snaps

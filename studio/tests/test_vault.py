@@ -381,10 +381,14 @@ def test_site_job_place_link_dangles_and_reports(client, tmp_spine_root,
 
     note = (tmp_spine_root / "testvale" / "maps" / "sites" / "marsh-camp" /
             "marsh-camp.md").read_text(encoding="utf-8")
-    assert "'[[the Docks]]'" in note  # written as asked, page not stubbed
+    assert "'[[the Docks]]'" in note
+    # Ticket 82: post_site stubs the attached place page (matching post_city)
+    stub = (tmp_spine_root / "testvale" / "lore" / "entities"
+            / "the Docks.md")
+    assert stub.is_file()
     r = client.get("/api/campaign/testvale/review")
     link_items = [i for i in r.json()["items"] if i.get("source") == "links"]
-    assert any("the Docks" in i["body"] for i in link_items)
+    assert not any("the Docks" in i["body"] for i in link_items)
 
 
 # ================================================= stage 4: generation on graph
@@ -718,3 +722,35 @@ def test_heading_chains_and_escaped_pipes_resolve(tmp_spine_root):
     danglings = [f["quote"] for f in links.findings("testvale")
                  if f["rule"] == "links/dangling"]
     assert not any("Kestra" in q for q in danglings), danglings
+
+
+def test_linkify_skips_frontmatter_and_code_blocks():
+    """Ticket 82: links.linkify_markdown() never mutates YAML frontmatter,
+    fenced code blocks (including ```statblock), or inline code spans, while
+    still linking the first real prose occurrence."""
+    entities = [
+        {"name": "House Ferrand", "aliases": ["Ferrand"]},
+        {"name": "Bridge Wardens", "aliases": []},
+    ]
+    md = (
+        "---\n"
+        "name: House Ferrand\n"
+        "faction: Bridge Wardens\n"
+        "---\n\n"
+        "# Bridge Wardens report\n\n"
+        "Use `House Ferrand` in scripts.\n\n"
+        "```statblock\n"
+        "name: Bridge Wardens Captain\n"
+        "employer: House Ferrand\n"
+        "```\n\n"
+        "In prose, House Ferrand paid the Bridge Wardens in silver.\n"
+    )
+    out = links.linkify_markdown(md, entities)
+    fm, rest = out.split("\n---\n", 1)
+    assert "[[" not in fm, f"frontmatter mutated: {fm}"
+    assert "Use `House Ferrand` in scripts." in rest
+    fence_start = rest.index("```statblock")
+    fence_end = rest.index("```\n", fence_start + 12) + 4
+    fence_block = rest[fence_start:fence_end]
+    assert "[[" not in fence_block, f"statblock fence mutated: {fence_block}"
+    assert "In prose, [[House Ferrand]] paid the [[Bridge Wardens]] in silver." in rest

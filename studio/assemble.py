@@ -128,9 +128,16 @@ def collect_sources(root):
         s["geography_path"] = None
         s["geography"] = None
     else:
-        geo_path = mapping / world_source
-        if not geo_path.is_file():
-            errors.append(f"missing required source: {geo_path} (from atlas)")
+        raw_src = str(world_source).strip()
+        geo_path = (mapping / raw_src).resolve()
+        try:
+            geo_path.relative_to(mapping.resolve())
+            inside_mapping = True
+        except ValueError:
+            inside_mapping = False
+        if not inside_mapping or not geo_path.is_file():
+            errors.append(
+                f"invalid or missing required source: {world_source!r} (from atlas)")
             s["geography_path"] = None
             s["geography"] = None
         else:
@@ -361,9 +368,13 @@ def build_timeline(camp, state):
         )
     dest = camp / "lore" / "timeline.yaml"
     _write_yaml(dest, {"entries": entries})
-    weeks = sorted({e["when"] for e in entries})
+    def _week_sort(label: str):
+        m = re.search(r"\d+", label)
+        return (int(m.group()) if m else 0, label)
+    weeks = sorted({e["when"] for e in entries}, key=_week_sort)
+    span = f"{weeks[0]}..{weeks[-1]}" if weeks else "empty"
     return ("lore/timeline.yaml", "built",
-            f"{len(entries)} entries ({weeks[0]}..{weeks[-1]}, source: authored)")
+            f"{len(entries)} entries ({span}, source: authored)")
 
 
 # lore/entities/ — the vault pages (obsidian-integration.md §1): one
@@ -496,9 +507,10 @@ def build_entities(camp, state):
     )
     pages = camp / "lore" / "entities"
     pages.mkdir(parents=True, exist_ok=True)
-    for old in pages.glob("*.md"):
-        old.unlink()  # idempotent: every run rewrites its own outputs
+    # Stage new entity pages first so a mid-loop error never leaves lore/entities/
+    # wiped; only remove stale files after all new pages are built cleanly.
     used = set()  # casefold: Windows filenames are case-insensitive
+    staged: list[tuple[str, str]] = []
     for e in entities:
         stem = _page_stem(e["name"]) or _slug(e["name"])
         filename = stem + ".md"
@@ -508,8 +520,12 @@ def build_entities(camp, state):
         meta = {k: e[k] for k in ("id", "kind", "name", "aliases") if e.get(k)}
         front = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True,
                                default_flow_style=False).strip()
-        (pages / filename).write_text(
-            f"---\n{front}\n---\n\n{e['note'].strip()}\n", encoding="utf-8")
+        staged.append((filename, f"---\n{front}\n---\n\n{e['note'].strip()}\n"))
+    for filename, content in staged:
+        (pages / filename).write_text(content, encoding="utf-8")
+    for old in pages.glob("*.md"):
+        if old.name.casefold() not in used:
+            old.unlink()  # idempotent: remove only stale leftovers
     return ("lore/entities/ (13 pages)", "built",
             f"{len(entities)} entity pages")
 
@@ -627,9 +643,10 @@ def build_city_map(camp, s):
     shutil.copy2(s["city_svg"], dest / s["city_svg"].name)
     shutil.copy2(s["city_geojson"], dest / s["city_geojson"].name)
     if s["city_params"] is not None:
-        s["city_params_data"] = yaml.safe_load(
+        loaded_params = yaml.safe_load(
             s["city_params"].read_text(encoding="utf-8")
         )
+        s["city_params_data"] = loaded_params if isinstance(loaded_params, dict) else {}
         shutil.copy2(s["city_params"], dest / "params.yaml")
         detail = ("settlemaker svg + geojson + generator params "
                   f"(seed {s['city_params_data'].get('seed')})")
@@ -682,7 +699,7 @@ def verify(root, camp):
         try:
             yaml.safe_load(p.read_text(encoding="utf-8"))
         except Exception as e:
-            errors.append(f"unparseable yaml {p.relative_to(root)}: {e}")
+            errors.append(f"unparseable yaml {_rel(root, p)}: {e}")
         else:
             checked += 1
 
@@ -697,7 +714,7 @@ def verify(root, camp):
 def print_summary(rows, camp, root):
     width = max(len(r[0]) for r in rows) + 2
     print()
-    print("Assembled campaign: " + str(camp.relative_to(root)))
+    print("Assembled campaign: " + _rel(root, camp))
     print("-" * 78)
     for target, action, detail in rows:
         print(f"  {target.ljust(width)}{action.ljust(9)} {detail}")

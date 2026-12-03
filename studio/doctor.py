@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -115,16 +116,32 @@ def check_imports(modules=None):
                fix="pip install -r studio/requirements.txt")
 
 
+_CMD_UNSAFE_RE = None
+
+
+def _cmd_safe_args(parts) -> bool:
+    """Reject cmd.exe metacharacters when invoking a .cmd/.bat shim via
+    cmd /d /c (list-form args do not protect cmd.exe from & | < > ^ % !)."""
+    for part in parts:
+        s = str(part or "")
+        if any(ch in s for ch in '&|<>^%!\r\n"'):
+            return False
+    return True
+
+
 def _version_of(cmd, cwd=None):
     """Run a --version-ish probe; (ran, version-or-error line).
 
     Windows .cmd/.bat shims cannot be exec'd directly by CreateProcess —
-    they go through ["cmd", "/c", <full path>, ...]. Still list-form args
-    against a resolved PATH entry, never a shell string."""
+    they go through ["cmd", "/d", "/c", <full path>, ...] only when the
+    path and args carry no cmd.exe metacharacters."""
     attempts = [cmd]
     where = shutil.which(cmd[0])
     if where and where.lower().endswith((".cmd", ".bat")):
-        attempts.insert(0, ["cmd", "/c", where, *cmd[1:]])
+        if _cmd_safe_args([where, *cmd[1:]]):
+            attempts.insert(0, ["cmd", "/d", "/c", where, *cmd[1:]])
+        else:
+            return False, f"unsafe metacharacter in batch shim path: {where}"
     last = "not found"
     for attempt in attempts:
         try:
@@ -153,7 +170,9 @@ def check_node():
         return _mk("node", False, "not on PATH",
                    fix="install Node 18+ (https://nodejs.org) — the map engines need it")
     ran, line = _version_of([where, "--version"])
-    note = "" if where.lower().endswith(".exe") else         " (a non-.exe shim — jobs may not be able to launch it)"
+    note = ""
+    if os.name == "nt" and not where.lower().endswith(".exe"):
+        note = " (a non-.exe shim — jobs may not be able to launch it)"
     return _mk("node", ran, f"launching {where}" + (f" ({line})" if ran else f" ({line})") + note,
                fix=None if ran else "node exists but would not run")
 
@@ -221,31 +240,52 @@ def check_engines():
     import engines
     out = []
 
-    def week_in_flight() -> bool:
-        if engines.week_flag_path().is_file():
-            return True
-        got = engines.ENGINE_LOCK.acquire(blocking=False)
-        if got:
-            engines.ENGINE_LOCK.release()
-        return not got
-
     for dirname, script, fix in ENGINES:
         name = f"engine: {dirname}"
         root = PARENT / dirname
         if not root.is_dir():
             out.append(_mk(name, False, f"{root} not found", fix=fix))
             continue
-        if root == engines.AGENTIC_SIMULATOR and week_in_flight():
-            out.append(_mk(name, True,
-                           "skipped — a week run is in progress; the probe "
-                           "would race the engine's state save",
-                           required=False))
-            continue
+        held_lock = False
+        if root == engines.AGENTIC_SIMULATOR:
+            if engines.week_flag_path().is_file() \
+                    or engines.engine_home_lock_held():
+                out.append(_mk(
+                    name, True,
+                    "skipped — a week run is in progress; the probe "
+                    "would race the engine's state save",
+                    required=False))
+                continue
+            held_lock = engines.ENGINE_LOCK.acquire(blocking=False)
+            if not held_lock:
+                out.append(_mk(
+                    name, True,
+                    "skipped — a week run is in progress; the probe "
+                    "would race the engine's state save",
+                    required=False))
+                continue
+            # Re-check flag/file lock once ENGINE_LOCK is held so a run that
+            # just started in another process is still skipped cleanly.
+            if engines.week_flag_path().is_file() \
+                    or engines.engine_home_lock_held():
+                engines.ENGINE_LOCK.release()
+                out.append(_mk(
+                    name, True,
+                    "skipped — a week run is in progress; the probe "
+                    "would race the engine's state save",
+                    required=False))
+                continue
         try:
-            rc, lines = engines.run_py(root, script, timeout=ENGINE_PROBE_TIMEOUT_S)
-        except Exception as e:  # noqa: BLE001 — a dead engine is a doctor finding
-            out.append(_mk(name, False, f"{script} could not run: {e}", fix=fix))
-            continue
+            try:
+                rc, lines = engines.run_py(
+                    root, script, timeout=ENGINE_PROBE_TIMEOUT_S)
+            except Exception as e:  # noqa: BLE001 — a dead engine is a doctor finding
+                out.append(_mk(name, False, f"{script} could not run: {e}",
+                               fix=fix))
+                continue
+        finally:
+            if held_lock:
+                engines.ENGINE_LOCK.release()
         ran = rc in (0, 1, 2) and bool(lines)
         detail = f"{script} runs (exit {rc}: " + (lines[0] if lines else "no output")[:70] + ")"
         out.append(_mk(name, ran, detail,
@@ -373,9 +413,11 @@ def check_vault():
         bits.append(f"{dangling} dangling link(s)")
     if collisions:
         bits.append(f"{collisions} name/alias collision(s)")
-    if bits:
+    if bits and problems:
+        detail = ", ".join(bits) + " (" + "; ".join(problems[:3]) + ") — see the Review queue"
+    elif bits:
         detail = ", ".join(bits) + " — see the Review queue"
-    if problems:
+    elif problems:
         detail = "; ".join(problems[:3])
     return _mk("vault links", not (dangling or collisions or problems), detail,
                fix="resolve dangling links by creating the page (or fix the "
@@ -555,89 +597,138 @@ def migrate_data_root(parent=None, data_root=None, out=print) -> int:
     cand_new = data_root / "scratch" / "map-candidates"
     legacy_world = parent / "agentic-simulator" / "world"
 
-    print(f"migrate-data-root: moving legacy campaign data under "
-          f"{data_root}")
+    out(f"migrate-data-root: moving legacy campaign data under "
+        f"{data_root}")
     if not pairs and not (cand_old.is_dir() and cand_old.exists()):
-        print("nothing to migrate — no legacy data dirs found (already "
-              "migrated, or a fresh checkout)")
+        out("nothing to migrate — no legacy data dirs found (already "
+            "migrated, or a fresh checkout)")
         return 0
 
-    # ---- refusal gates, ALL checked before ANY move (all-or-nothing) ----
-    blockers = []
-    if legacy_world.is_dir():
-        week_flag = legacy_world / ".week-run-flag"
-        if week_flag.is_file():
-            blockers.append(f"a week run is in flight or was interrupted "
-                            f"({week_flag}) — let it finish / boot the "
-                            "studio once to restore, then migrate")
-        home_lock = legacy_world / ".engine-home.lock"
-        if spine.file_lock_held(home_lock):
-            blockers.append(f"the engine home is held by a running process "
-                            f"({home_lock})")
-    old_campaigns = parent / "campaigns"
-    if old_campaigns.is_dir():
-        held = [lk.name for lk in
-                (old_campaigns / ".locks").glob("*.lock")
-                if spine.file_lock_held(lk)] \
-            if (old_campaigns / ".locks").is_dir() else []
-        if held:
-            blockers.append("campaign lock(s) held by a running writer: "
-                            + ", ".join(held))
-    collisions = [str(new) for _, new in pairs if new.exists()]
-    if collisions:
-        blockers.append("target(s) already exist (the migration never "
-                        "merges): " + ", ".join(collisions))
-    tracked = None
-    if cand_old.is_dir():
+    # Hold in-process ENGINE_LOCK across refusal checks and moves so an
+    # in-process week run cannot race the migration.
+    got_engine_lock = engines.ENGINE_LOCK.acquire(blocking=False)
+    try:
+        # ---- refusal gates, ALL checked before ANY move (all-or-nothing) ----
+        blockers = []
+        if not got_engine_lock:
+            blockers.append("an in-process engine run holds ENGINE_LOCK — "
+                            "wait for it to finish, then migrate")
+        if legacy_world.is_dir():
+            week_flag = legacy_world / ".week-run-flag"
+            if week_flag.is_file():
+                blockers.append(f"a week run is in flight or was interrupted "
+                                f"({week_flag}) — let it finish / boot the "
+                                "studio once to restore, then migrate")
+            home_lock = legacy_world / ".engine-home.lock"
+            if spine.file_lock_held(home_lock):
+                blockers.append(f"the engine home is held by a running process "
+                                f"({home_lock})")
+        old_campaigns = parent / "campaigns"
+        if old_campaigns.is_dir():
+            held = [lk.name for lk in
+                    (old_campaigns / ".locks").glob("*.lock")
+                    if spine.file_lock_held(lk)] \
+                if (old_campaigns / ".locks").is_dir() else []
+            if held:
+                blockers.append("campaign lock(s) held by a running writer: "
+                                + ", ".join(held))
+        collisions = [str(new) for _, new in pairs if new.exists()]
+        tracked = None
+        cand_moves: list[tuple[Path, Path]] = []
+        if cand_old.is_dir():
+            try:
+                tracked = _git_tracked_candidates(parent / "dnd-mapping")
+            except RuntimeError as e:
+                blockers.append(str(e))
+            else:
+                prefix = "worlds/candidates/"
+                for f in sorted(cand_old.rglob("*")):
+                    if not f.is_file():
+                        continue
+                    rel = f.relative_to(cand_old).as_posix()
+                    if prefix + rel in tracked:
+                        continue  # curated and tracked — stays
+                    dest = cand_new / rel
+                    if dest.exists():
+                        collisions.append(str(dest))
+                    else:
+                        cand_moves.append((f, dest))
+        if collisions:
+            blockers.append("target(s) already exist (the migration never "
+                            "merges): " + ", ".join(collisions))
+        if blockers:
+            out("REFUSED — nothing was moved:")
+            for b in blockers:
+                out(f"  - {b}")
+            return 1
+
+        # ---- the moves ----
+        n = 0
+        moved_dirs: list[tuple[Path, Path]] = []
+        moved_cands: list[tuple[Path, Path]] = []
         try:
-            tracked = _git_tracked_candidates(parent / "dnd-mapping")
-        except RuntimeError as e:
-            blockers.append(str(e))
-    if blockers:
-        print("REFUSED — nothing was moved:")
-        for b in blockers:
-            print(f"  - {b}")
-        return 1
-
-    # ---- the moves ----
-    n = 0
-    for old, new in pairs:
-        if old.is_dir():
-            _move_dir(old, new, out)
-            n += 1
-    if cand_old.is_dir() and tracked is not None:
-        prefix = "worlds/candidates/"
-        scratch_moved = 0
-        for f in sorted(cand_old.rglob("*")):
-            if not f.is_file():
-                continue
-            rel = f.relative_to(cand_old).as_posix()
-            if prefix + rel in tracked:
-                continue  # curated and tracked — stays
-            dest = cand_new / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(f), str(dest))
-            scratch_moved += 1
-        # prune dirs the scratch move emptied (tracked content remains)
-        for d in sorted((p for p in cand_old.rglob("*") if p.is_dir()),
-                        key=lambda p: len(p.parts), reverse=True):
-            if not any(d.iterdir()):
-                d.rmdir()
-        if scratch_moved:
-            out(f"  moved {scratch_moved} untracked file(s) {cand_old}")
-            out(f"    -> {cand_new} (tracked curated candidates stayed put)")
-            n += 1
-    if n == 0:
-        print("nothing to migrate — no legacy data dirs found (already "
-              "migrated, or a fresh checkout)")
+            for old, new in pairs:
+                if old.is_dir():
+                    # Re-check cross-process locks immediately before moving
+                    if old == legacy_world and spine.file_lock_held(
+                            legacy_world / ".engine-home.lock"):
+                        raise RuntimeError(
+                            f"the engine home lock became held before moving {old}")
+                    if old == old_campaigns and (old_campaigns / ".locks").is_dir():
+                        held_now = [lk.name for lk in
+                                    (old_campaigns / ".locks").glob("*.lock")
+                                    if spine.file_lock_held(lk)]
+                        if held_now:
+                            raise RuntimeError(
+                                "campaign lock(s) became held before moving "
+                                f"{old}: {', '.join(held_now)}")
+                    _move_dir(old, new, out)
+                    moved_dirs.append((old, new))
+                    n += 1
+            if cand_moves:
+                for src, dest in cand_moves:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(src), str(dest))
+                    moved_cands.append((src, dest))
+                # prune dirs the scratch move emptied (tracked content remains)
+                for d in sorted((p for p in cand_old.rglob("*") if p.is_dir()),
+                                key=lambda p: len(p.parts), reverse=True):
+                    if not any(d.iterdir()):
+                        d.rmdir()
+                out(f"  moved {len(moved_cands)} untracked file(s) {cand_old}")
+                out(f"    -> {cand_new} (tracked curated candidates stayed put)")
+                n += 1
+        except (OSError, RuntimeError) as e:
+            # Best-effort rollback of anything moved earlier in this call
+            for src, dest in reversed(moved_cands):
+                try:
+                    if dest.exists() and not src.exists():
+                        src.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(dest), str(src))
+                except OSError:
+                    pass
+            for old, new in reversed(moved_dirs):
+                try:
+                    if new.exists() and not old.exists():
+                        shutil.move(str(new), str(old))
+                except OSError:
+                    pass
+            out(f"FAILED — migration aborted: {e}")
+            return 1
+        if n == 0:
+            out("nothing to migrate — no legacy data dirs found (already "
+                "migrated, or a fresh checkout)")
+            return 0
+        out("")
+        out(f"done: {n} location(s) migrated. Notes:")
+        out("  - an Obsidian vault opened from the old campaigns/ path must be")
+        out(f"    re-opened once at {data_root / 'campaigns'}; obsidian:// links")
+        out("    the app builds follow the move on their own")
+        out("  - re-run python studio/doctor.py to see all checks green")
         return 0
-    print()
-    print(f"done: {n} location(s) migrated. Notes:")
-    print("  - an Obsidian vault opened from the old campaigns/ path must be")
-    print(f"    re-opened once at {data_root / 'campaigns'}; obsidian:// links")
-    print("    the app builds follow the move on their own")
-    print("  - re-run python studio/doctor.py to see all checks green")
-    return 0
+    finally:
+        if got_engine_lock:
+            engines.ENGINE_LOCK.release()
 
 
 # ------------------------------------------------------------------- llm key
@@ -719,7 +810,8 @@ def probe_llm(key, url=None, model=None):
                 or (err.get("code") if isinstance(err, dict) else None)
         except ValueError:
             pass
-        if "api.z.ai" in url and code is not None and str(code) == "1113":
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if host == "api.z.ai" and code is not None and str(code) == "1113":
             return False, "plan pool reachable but balance/subscription door " \
                           "wrong — use the coding endpoint", \
                    f"requests must hit {API_URL} (the studio already does); " \
@@ -810,20 +902,22 @@ def report(probe=None, modules=None, live_llm=True):
 def _node_import_ok(entry: Path, timeout: int = ENGINE_PROBE_TIMEOUT_S):
     """(loads, why) — can node import this module at all? Broken or
     half-installed node_modules shows up as a resolution error here.
-    Dynamic import works for ESM and CJS alike. List-form args (the parent
-    path contained `&` until 2026-10-04)."""
+    Dynamic import works for ESM and CJS alike. Uses engines.node_executable()
+    and treats missing node or timeout honestly as unable to verify."""
+    import engines
     probe = ("import(require('url').pathToFileURL(process.argv[1]).href)"
              ".then(function () {}, function (e) {"
              "console.error(String(e)); process.exit(3); })")
-    cmd = ["node", "-e", probe, str(entry)]
+    node_bin = engines.node_executable()
+    cmd = [node_bin, "-e", probe, str(entry)]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,
                               encoding="utf-8", errors="replace",
                               timeout=timeout)
     except FileNotFoundError:
-        return True, "node not on PATH — cannot probe (skipped)"
+        return False, "node not on PATH — cannot verify module"
     except subprocess.TimeoutExpired:
-        return True, "import did not return in time (assumed loadable)"
+        return False, "node import probe timed out"
     if proc.returncode == 0:
         return True, f"{entry.name} loads"
     lines = [ln for ln in (proc.stderr or "").strip().splitlines() if ln]
@@ -875,12 +969,15 @@ def fmg_ok(root=None):
 def _npm_cmd(args):
     """[npm, *args] — or through its .cmd/.bat shim, which CreateProcess
     cannot exec directly (same story as _version_of above). None when npm
-    is not on PATH at all."""
+    is not on PATH at all or when the shim path contains unsafe cmd.exe
+    metacharacters."""
     where = shutil.which("npm")
     if not where:
         return None
     if where.lower().endswith((".cmd", ".bat")):
-        return ["cmd", "/c", where, *args]
+        if not _cmd_safe_args([where, *args]):
+            return None
+        return ["cmd", "/d", "/c", where, *args]
     return ["npm", *args]
 
 
@@ -950,6 +1047,30 @@ def plan_fixes(rep=None):
                     "advice": BUNDLE_TOOL_ADVICE,
                 })
                 continue
+            # Vendor-patch drift on FMG (vitest.mjs is present, only
+            # headless-export.test.ts drifted from vendor-patches/): copy the
+            # tracked patch directly instead of running a no-op `npm install`.
+            if label == "Fantasy-Map-Generator" and "vendor-patches" in (why or ""):
+                tracked = (PARENT / "dnd-mapping" / "vendor-patches" / "fmg"
+                           / "headless-export.test.ts")
+                installed = root / "src" / "generators" / "headless-export.test.ts"
+                if (root / "node_modules" / "vitest" / "vitest.mjs").is_file() \
+                        and tracked.is_file() \
+                        and (not installed.is_file()
+                             or tracked.read_bytes() != installed.read_bytes()):
+                    plans.append({
+                        "name": "vendor patch: Fantasy-Map-Generator",
+                        "why": why,
+                        "cmd": [
+                            sys.executable, "-c",
+                            "import pathlib, shutil, sys; "
+                            "pathlib.Path(sys.argv[2]).parent.mkdir(parents=True, exist_ok=True); "
+                            "shutil.copy2(sys.argv[1], sys.argv[2])",
+                            str(tracked), str(installed),
+                        ],
+                        "cwd": None, "env": None, "do": True, "advice": None,
+                    })
+                    continue
             base = NPM_INSTALL_FMG if label == "Fantasy-Map-Generator" \
                 else NPM_INSTALL_CMD
             cmd = _npm_cmd(base[1:])

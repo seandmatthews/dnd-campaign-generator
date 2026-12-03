@@ -195,3 +195,31 @@ def test_atlas_route_serves_the_real_file(client):
     disk = (STUDIO_DIR.parent / "docs" / "for-new-gms" / "ATLAS.md").read_text(
         encoding="utf-8")
     assert r.text == disk
+
+
+def test_publish_presets_rejects_flag_injection(
+        client, tmp_spine_root, monkeypatch):
+    """Ticket 82: post_publish_presets rejects --flag / unsafe pack names
+    with 422 before spawning the companion subprocess."""
+    stub = tmp_spine_root / "companion"
+    (stub / "src" / "avtt").mkdir(parents=True)
+    (stub / "src" / "avtt" / "publish.py").write_text("print('ok')\n",
+                                                      encoding="utf-8")
+    monkeypatch.setenv("AVTT_INTEGRATION_HOME", str(stub))
+    spawned = []
+    monkeypatch.setattr(table_router.subprocess, "run",
+                        lambda *a, **kw: spawned.append(a))
+
+    for bad_pack in ("--evil", "-x", "pack with space", "../escape"):
+        r = client.post(
+            "/api/campaign/testvale/table-setup/publish-presets",
+            json={"pack": bad_pack})
+        assert r.status_code == 422, (bad_pack, r.status_code, r.text)
+    assert spawned == []
+
+    # post_publish_scenes also rejects leading-dash site names
+    r_site = client.post(
+        "/api/campaign/testvale/table-setup/publish-scenes",
+        json={"site": "--evil"})
+    assert r_site.status_code == 422, r_site.text
+    assert spawned == []

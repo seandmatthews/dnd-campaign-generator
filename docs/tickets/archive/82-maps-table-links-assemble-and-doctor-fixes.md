@@ -1,6 +1,6 @@
 # 82 — Harden maps/table CLI args, links, assemble, spine, obsidian_vault, and doctor
 
-**Status:** proposed
+**Status:** completed (2026-12-02)
 **Priority:** P2 — CLI option injection in `table.py`/`maps.py`; `post_site` TOCTOU overwrite; `links.linkify_markdown` corrupts frontmatter/statblocks; `doctor.migrate_data_root` overwrites `cand_new` and `cmd /c` injection
 **Area:** `studio/routers/table.py`, `studio/routers/maps.py`, `studio/links.py`, `studio/assemble.py`, `studio/spine.py`, `studio/doctor.py`, `studio/obsidian_vault.py`, `studio/session_notes.py`, `studio/run.py`
 **Found by:** adversarial review 2026-12-02
@@ -41,8 +41,24 @@
 
 ## Acceptance criteria
 
-- [ ] `post_publish_presets`, `post_site`, and `post_city` reject `--flag` / invalid `seed` inputs with 422; `post_site` re-checks collisions inside the job and stubs `body.place`; `post_world_map` snapshots canon — pinned by `studio/tests/test_sites_job.py::test_site_seed_validation_and_in_lock_collision` and `test_table_setup.py::test_publish_presets_rejects_flag_injection`
-- [ ] `links.linkify_markdown()` never mutates YAML frontmatter, ```` ```statblock ```` fences, or inline code — pinned by `studio/tests/test_vault.py::test_linkify_skips_frontmatter_and_code_blocks`
-- [ ] `spine.load_campaign_yaml()`/`load_geography()` raise `CampaignFileError` on non-dict YAML; `apply_statblock_fence()` rejects unclosed fences — pinned by `studio/tests/test_statblock_fence.py::test_unclosed_fence_rejected` and `test_campaigns.py::test_non_dict_campaign_and_geography_422`
-- [ ] `doctor.migrate_data_root()` refuses collisions in `cand_new`, `check_engines()` respects `ENGINE_LOCK`, and `plan_fixes()` repairs vendor-patch drift — pinned by `studio/tests/test_data_root.py::test_migrate_refuses_cand_new_collision` and `test_doctor_fix.py::test_plan_fixes_repairs_vendor_patch_drift`
-- [ ] `obsidian_vault` handles UTF-8 BOM, refuses non-dict `"vaults"`, preserves symlink targets, and wraps `OSError` — pinned by `studio/tests/test_obsidian_vault.py::test_obsidian_bom_malformed_vaults_and_oserror`
+- [x] `post_publish_presets`, `post_site`, and `post_city` reject `--flag` / invalid `seed` inputs with 422; `post_site` re-checks collisions inside the job and stubs `body.place`; `post_world_map` snapshots canon — pinned by `studio/tests/test_sites_job.py::test_site_seed_validation_and_in_lock_collision` and `test_table_setup.py::test_publish_presets_rejects_flag_injection`
+- [x] `links.linkify_markdown()` never mutates YAML frontmatter, ```` ```statblock ```` fences, or inline code — pinned by `studio/tests/test_vault.py::test_linkify_skips_frontmatter_and_code_blocks`
+- [x] `spine.load_campaign_yaml()`/`load_geography()` raise `CampaignFileError` on non-dict YAML; `apply_statblock_fence()` rejects unclosed fences — pinned by `studio/tests/test_statblock_fence.py::test_unclosed_fence_rejected` and `test_campaigns.py::test_non_dict_campaign_and_geography_422`
+- [x] `doctor.migrate_data_root()` refuses collisions in `cand_new`, `check_engines()` respects `ENGINE_LOCK`, and `plan_fixes()` repairs vendor-patch drift — pinned by `studio/tests/test_data_root.py::test_migrate_refuses_cand_new_collision` and `test_doctor_fix.py::test_plan_fixes_repairs_vendor_patch_drift`
+- [x] `obsidian_vault` handles UTF-8 BOM, refuses non-dict `"vaults"`, preserves symlink targets, and wraps `OSError` — pinned by `studio/tests/test_obsidian_vault.py::test_obsidian_bom_malformed_vaults_and_oserror`
+
+## Implementation notes (2026-12-02)
+
+- **`studio/routers/table.py` & `studio/routers/maps.py`:**
+  - Validated `pack` (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`) and `site` (no leading `-`, control chars, >120 chars) in `table.py`; tightened `_SEED_RE` (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`) and validated `burg`, `site_name`, and `seed` in `maps.py`.
+  - `post_site` re-checks `_recorded_map_identity` inside the job under the campaign lock, cleans stale `engine_dir` artifacts before running, and calls `_stub_place_page()` when `body.place` is supplied.
+  - `post_world_map` re-resolves `spine.world_source(name)` inside the job and commits `canon.snapshot()`; `post_world` unlinks stale `world/source.*` siblings after copying `source.json`.
+- **`studio/links.py`, `studio/assemble.py`, `studio/spine.py`:**
+  - `links.linkify_markdown()` computes `_protected_spans()` to skip YAML frontmatter, fenced code blocks (including ```` ```statblock ````), inline code spans, headings, and table rows; narrowed map-collision suppression in `_build_index()` strictly to `{map, entity}`.
+  - `assemble.py` checks `world_source` containment inside `mapping`, sorts timeline weeks numerically, stages entity writes before removing stale pages, guards comment-only `params.yaml`, and uses `_rel()` for external `CAMPAIGN_DATA_ROOT`.
+  - `spine.load_campaign_yaml()`/`load_geography()` raise `CampaignFileError` on non-dict YAML; `apply_statblock_fence()` requires a closing ``` line; `migrate_entities_yaml_to_pages()` pre-validates all filenames before writing any page.
+- **`studio/doctor.py`, `studio/obsidian_vault.py`, `studio/session_notes.py`, `studio/run.py`:**
+  - `doctor.migrate_data_root()` uses `out()` everywhere, checks `cand_new` file collisions before any move, holds `ENGINE_LOCK` + re-checks file locks before moving, and rolls back moved items on error.
+  - `doctor.check_engines()` holds `ENGINE_LOCK` across the simulator probe and checks `engine_home_lock_held()`; `plan_fixes()` copies the tracked FMG vendor patch on patch drift; `_version_of()`/`_npm_cmd()` reject cmd.exe metacharacters and use `cmd /d /c`; `check_node()` gates the `.exe` shim warning on Windows; `probe_llm()` checks `urlparse(url).hostname == "api.z.ai"`; `_node_import_ok()` uses `engines.node_executable()` and reports missing/timeout as `False`; `check_vault()` preserves dangling-link counts alongside collision details.
+  - `obsidian_vault.py` reads with `utf-8-sig`, refuses non-dict `"vaults"`, resolves symlinks before atomic replace, wraps `OSError` in `ObsidianConfigError`, and strips `OBSIDIAN_CONFIG`.
+  - `session_notes.py` catches `CampaignError`/`OSError`/`UnicodeDecodeError` cleanly; `run.py` validates `STUDIO_PORT` (`1..65535`) and cancels the browser-open timer in `finally`.

@@ -68,12 +68,13 @@ router = APIRouter()
 # (wrap globs *.uvtt) and a concurrent import would blur the candidates diff.
 MAPPING_LOCK = threading.Lock()
 
-_SEED_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SEED_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _SITE_KINDS = ("dungeon", "cave", "camp")
 # characters a scene directory (engine home, Windows) cannot carry, plus
 # the control-char class every spine validator carries (NUL breaks
 # path.resolve; the rest never belongs in a name) — ticket 64
 _BAD_SITE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_MAP_LABEL_MAX = 120
 
 
 class CityBody(BaseModel):
@@ -564,6 +565,12 @@ def post_city(name: str, body: CityBody):
     if not burg:
         raise HTTPException(status_code=422,
                             detail="burg must be a non-empty name or burg id")
+    if burg.startswith("-") or len(burg) > _MAP_LABEL_MAX \
+            or any(ord(ch) < 32 for ch in burg):
+        raise HTTPException(
+            status_code=422,
+            detail=f"invalid burg {burg!r} — must not start with '-' or "
+                   f"exceed {_MAP_LABEL_MAX} characters")
     if not spine.slugify(burg):
         raise HTTPException(
             status_code=422,
@@ -802,6 +809,14 @@ def post_world(name: str, body: WorldBody):
                 engines.copy_file(source, aside)
                 log(f"genesis record preserved -> world/genesis/{aside.name}")
             engines.copy_file(dump, source)
+            # Remove any stale world/source.map (or other source.* sibling)
+            # so spine.world_source() resolves unambiguously to source.json.
+            for other_src in world.glob("source.*"):
+                if other_src.name != source.name and other_src.is_file():
+                    try:
+                        other_src.unlink()
+                    except OSError:
+                        pass
             log("genesis record copied -> world/source.json")
 
             candidates = engines.candidate_drop_dir()
@@ -887,11 +902,16 @@ def post_world_map(name: str):
                    "record or not at all (fed-or-refused)")
 
     def job(log):
+        live_source = spine.world_source(name)
+        if live_source is None:
+            raise RuntimeError(
+                "campaign has no world/source.* — generate a world first")
         out = d / "world" / "map.svg"
-        log(f"rendering world/map.svg from {source.name} "
+        log(f"rendering world/map.svg from {live_source.name} "
             "(read-only: geography is not regenerated)")
-        info = worldmap.render_world_map(source, out)
+        info = worldmap.render_world_map(live_source, out)
         log(f"mode: {info['mode']}")
+        canon.snapshot(name, f"campaign/{name}: render world map")
         return {"svg": f"/campaign-file/{name}/world/map.svg",
                 "mode": info["mode"]}
 
@@ -916,6 +936,11 @@ def post_site(name: str, body: SiteBody):
     if not site_name:
         raise HTTPException(status_code=422,
                             detail="name must be a non-empty site name")
+    if site_name.startswith("-") or len(site_name) > _MAP_LABEL_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=f"site name must not start with '-' or exceed "
+                   f"{_MAP_LABEL_MAX} characters")
     if _BAD_SITE_NAME.search(site_name):
         raise HTTPException(
             status_code=422,
@@ -928,8 +953,17 @@ def post_site(name: str, body: SiteBody):
         raise HTTPException(
             status_code=422,
             detail=f"site {site_name!r} has no usable slug — name it with letters or digits")
-    seed = (body.seed or "").strip() or str(
-        zlib.crc32(spine.slugify(site_name).encode("utf-8")) % 10_000_000)
+    raw_seed = (body.seed or "").strip()
+    if raw_seed:
+        if not _SEED_RE.fullmatch(raw_seed):
+            raise HTTPException(
+                status_code=422,
+                detail="seed must be 1-64 characters of letters, digits, "
+                       "underscores, or hyphens (and must not start with '-')")
+        seed = raw_seed
+    else:
+        seed = str(
+            zlib.crc32(spine.slugify(site_name).encode("utf-8")) % 10_000_000)
     slug = spine.slugify(site_name)
     # ticket 64: 'Drowned Crypt' vs 'drowned crypt' slugify to one
     # maps/sites/<slug>/ — the second job used to replace the first's
@@ -945,6 +979,18 @@ def post_site(name: str, body: SiteBody):
             raise HTTPException(status_code=422, detail=str(e))
 
     def job(log):
+        # Re-check collision INSIDE the campaign lock so two queued jobs
+        # targeting the same slug with different names/kinds cannot overwrite
+        # each other (ticket 82).
+        dest = d / "maps" / "sites" / slug
+        if dest.is_dir():
+            have_label, have_kind = _recorded_map_identity(dest, slug)
+            if have_label != site_name or have_kind != kind:
+                raise RuntimeError(
+                    f"maps/sites/{slug}/ already holds "
+                    f"{have_label or 'an unreadable artifact set'} "
+                    f"({have_kind or 'unknown kind'}) — refusing to replace "
+                    f"it with {site_name!r} ({kind})")
         root = engines.DND_MAPPING
         # the battlemap engine home is under the campaign-data root; the
         # subprocesses get CAMPAIGN_DATA_ROOT from engines._run, and --dir /
@@ -962,6 +1008,10 @@ def post_site(name: str, body: SiteBody):
             # replaces the base on both platforms, so pass it through
             rel = str(engine_dir)
         with MAPPING_LOCK:
+            # Clear stale artifacts in engine_dir (e.g., leftover *.uvtt)
+            # before running the pipeline.
+            if engine_dir.exists():
+                shutil.rmtree(engine_dir, ignore_errors=True)
 
             def stage(label, call, what):
                 log(label)
@@ -1014,7 +1064,6 @@ def post_site(name: str, body: SiteBody):
                 raise RuntimeError(
                     "scene pipeline did not produce: " + ", ".join(missing))
 
-            dest = d / "maps" / "sites" / slug
             # vault-unique basenames (§4): <slug>.png/.svg/.json — embeds
             # resolve by filename, and every site used to collide on scene.*
             # (the UVTT already ships as <slug>.uvtt)
@@ -1023,6 +1072,8 @@ def post_site(name: str, body: SiteBody):
                 log(f"copied {p.name} -> maps/sites/{slug}/")
             engines.copy_file(uvtt, dest / uvtt.name)
             log(f"copied {uvtt.name} -> maps/sites/{slug}/")
+        if place:
+            _stub_place_page(name, place, log)
         # provenance beside the artifact set, as cities do — atomic like
         # every canon write (ticket 64)
         spine.write_text_atomic(dest / "params.yaml", yaml.safe_dump(

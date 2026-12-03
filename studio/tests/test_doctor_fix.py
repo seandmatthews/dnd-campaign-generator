@@ -329,3 +329,72 @@ def test_main_json_still_prints_the_api_shape(monkeypatch, capsys):
     import json
     body = json.loads(capsys.readouterr().out)
     assert body["ok"] is True and body["checks"][0]["name"] == "python"
+
+
+def test_plan_fixes_repairs_vendor_patch_drift(tmp_path, monkeypatch):
+    """Ticket 82:
+    1. When FMG's installed headless runner drifts from vendor-patches/,
+       plan_fixes() plans a patch-copy repair (not a no-op npm install)
+       that copies the tracked file into place.
+    2. check_engines() skips agentic-simulator when ENGINE_LOCK or
+       engine_home_lock_held() is active, and holds ENGINE_LOCK during probe.
+    """
+    import engines
+
+    fmg_dir = tmp_path / "dnd-mapping" / "tools" / "Fantasy-Map-Generator"
+    (fmg_dir / "node_modules" / "vitest").mkdir(parents=True)
+    (fmg_dir / "node_modules" / "vitest" / "vitest.mjs").write_text(
+        "export {};\n", encoding="utf-8")
+    installed = fmg_dir / "src" / "generators" / "headless-export.test.ts"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("// old drifted runner\n", encoding="utf-8")
+
+    tracked = (tmp_path / "dnd-mapping" / "vendor-patches" / "fmg"
+               / "headless-export.test.ts")
+    tracked.parent.mkdir(parents=True)
+    tracked.write_text("// new patched runner\n", encoding="utf-8")
+
+    monkeypatch.setattr(doctor, "PARENT", tmp_path)
+    monkeypatch.setattr(doctor, "FMG_DIR", fmg_dir)
+    monkeypatch.setattr(doctor, "SETTLEMAKER_DIR", tmp_path / "no-settlemaker")
+    monkeypatch.setattr(doctor, "is_bundle_install", lambda: False)
+
+    plans = doctor.plan_fixes(_fake_report())
+    patch_plans = [p for p in plans if "vendor patch" in p["name"]]
+    assert len(patch_plans) == 1, plans
+    assert patch_plans[0]["do"] is True
+    assert "npm" not in " ".join(patch_plans[0]["cmd"])
+
+    # Applying the plan actually restores the file byte-for-byte
+    ran = doctor.apply_fixes(patch_plans, dry=False, out=lambda _s: None)
+    assert ran == 1
+    assert installed.read_bytes() == tracked.read_bytes()
+    assert doctor.fmg_ok(fmg_dir)[0] is True
+
+    # 2. check_engines() respects ENGINE_LOCK and holds it across the probe
+    sim_dir = tmp_path / "agentic-simulator"
+    sim_dir.mkdir(parents=True)
+    monkeypatch.setattr(engines, "AGENTIC_SIMULATOR", sim_dir)
+    monkeypatch.setattr(engines, "week_flag_path",
+                        lambda: tmp_path / "no-flag")
+    monkeypatch.setattr(engines, "engine_home_lock_held", lambda: False)
+
+    seen_lock_held = []
+
+    def fake_run_py(root, script, timeout=30):
+        if root == sim_dir:
+            seen_lock_held.append(engines.ENGINE_LOCK.locked())
+        return 0, ["ok"]
+
+    monkeypatch.setattr(engines, "run_py", fake_run_py)
+    doctor.check_engines()
+    assert seen_lock_held == [True], seen_lock_held
+    assert engines.ENGINE_LOCK.locked() is False
+
+    # When engine_home_lock_held() is True, the simulator probe is skipped
+    seen_lock_held.clear()
+    monkeypatch.setattr(engines, "engine_home_lock_held", lambda: True)
+    checks = doctor.check_engines()
+    sim_check = next(c for c in checks if c["name"] == "engine: agentic-simulator")
+    assert "skipped" in sim_check["detail"]
+    assert seen_lock_held == []

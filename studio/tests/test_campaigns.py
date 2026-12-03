@@ -157,3 +157,24 @@ def test_listed_name_stays_the_directory_and_alias_snapshots_commit(
         "entries: []\n", encoding="utf-8")
     snap = canon.snapshot_result("testvale", "campaign/testvale: canonical")
     assert snap["state"] == "committed", snap
+
+
+def test_non_dict_campaign_and_geography_422(client, tmp_spine_root):
+    """Ticket 82: spine.load_campaign_yaml() and load_geography() raise
+    CampaignFileError (422) when the file parses to a non-dict (list/scalar)."""
+    import pytest
+    import spine
+
+    camp_yaml = tmp_spine_root / "testvale" / "campaign.yaml"
+    geo_yaml = tmp_spine_root / "testvale" / "world" / "geography.yaml"
+
+    geo_yaml.parent.mkdir(parents=True, exist_ok=True)
+    geo_yaml.write_text("- not-a-mapping\n", encoding="utf-8")
+    with pytest.raises(spine.CampaignFileError, match="mapping"):
+        spine.load_geography("testvale")
+
+    camp_yaml.write_text("- just\n- a\n- list\n", encoding="utf-8")
+    with pytest.raises(spine.CampaignFileError, match="mapping"):
+        spine.load_campaign_yaml("testvale")
+    r = client.get("/api/campaign/testvale")
+    assert r.status_code == 422, r.text

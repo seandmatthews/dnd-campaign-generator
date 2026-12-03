@@ -242,3 +242,18 @@ def test_statblock_target_containment(client, tmp_spine_root):
         r = client.post("/api/campaign/testvale/review/approve",
                         json={"file": "lore/pending-fences.yaml", "all": True})
         assert r.status_code == 422, (bad, r.status_code, r.text)
+
+
+def test_unclosed_fence_rejected():
+    """Ticket 82: spine.apply_statblock_fence() requires a closing ``` line."""
+    import pytest
+    with pytest.raises(spine.CampaignError, match="closing"):
+        spine.apply_statblock_fence(
+            "---\nname: Guard\n---\n\nBody.\n",
+            "```statblock\nname: Guard\nAC: 14\n",
+        )
+    with pytest.raises(spine.CampaignError, match="closing"):
+        spine.apply_statblock_fence(
+            "---\nname: Guard\n---\n\nBody.\n",
+            "```statblock",
+        )

@@ -129,3 +129,37 @@ def test_non_object_config_refused(cfg):
     cfg.write_text("[1, 2, 3]", encoding="utf-8")
     with pytest.raises(obsidian_vault.ObsidianConfigError):
         obsidian_vault.register(str(cfg.parent / "lore"))
+
+
+def test_obsidian_bom_malformed_vaults_and_oserror(cfg, monkeypatch):
+    """Ticket 82:
+    1. UTF-8 BOM in obsidian.json is read cleanly.
+    2. Non-dict 'vaults' field is refused instead of silently wiped.
+    3. OSError during write is wrapped as ObsidianConfigError (409, not 500).
+    4. Whitespace-only OBSIDIAN_CONFIG falls back to platform default.
+    """
+    # 1. UTF-8 BOM handled cleanly
+    cfg.write_bytes(b"\xef\xbb\xbf" + json.dumps({"vaults": {}}).encode("utf-8"))
+    res = obsidian_vault.register(str(cfg.parent / "lore"))
+    assert res["registered"] is True and res["already"] is False
+    assert obsidian_vault.is_registered(str(cfg.parent / "lore")) is True
+
+    # 2. Non-dict 'vaults' refused without clobbering
+    cfg.write_text(json.dumps({"vaults": ["not-a-dict"]}), encoding="utf-8")
+    with pytest.raises(obsidian_vault.ObsidianConfigError, match="vaults"):
+        obsidian_vault.register(str(cfg.parent / "lore2"))
+    assert json.loads(cfg.read_text("utf-8")) == {"vaults": ["not-a-dict"]}
+
+    # 3. OSError during atomic write is wrapped as ObsidianConfigError
+    cfg.write_text(json.dumps({"vaults": {}}), encoding="utf-8")
+    import spine
+    monkeypatch.setattr(
+        spine, "write_text_atomic",
+        lambda *a, **kw: (_ for _ in ()).throw(PermissionError("locked")))
+    with pytest.raises(obsidian_vault.ObsidianConfigError, match="could not update"):
+        obsidian_vault.register(str(cfg.parent / "lore3"))
+
+    # 4. Whitespace-only OBSIDIAN_CONFIG is ignored (falls back to default path)
+    monkeypatch.setenv("OBSIDIAN_CONFIG", "   ")
+    resolved = obsidian_vault.config_path()
+    assert resolved.name == "obsidian.json"

@@ -271,7 +271,8 @@ def main(argv=None) -> int:
     except session_store.SessionConflict as e:
         print(f"conflict: {e}", file=sys.stderr)
         return 1
-    except session_store.SessionError as e:
+    except (session_store.SessionError, spine.CampaignError,
+            OSError, UnicodeDecodeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
