@@ -86,8 +86,18 @@ def encoding_finding(path):
                     "as UTF-8); structural checks skipped for this file"}
 
 
+def _strip_non_prose(text):
+    """Remove YAML frontmatter, fenced code blocks (including statblocks),
+    inline code spans, and URLs so rhythm/adverb checks see only prose."""
+    body = re.sub(r"\A---\r?\n.*?\r?\n---\r?\n?", "", text, flags=re.DOTALL)
+    body = re.sub(r"(?ms)^[ \t]*```[^\n]*\n.*?^[ \t]*```[ \t]*\r?$", "", body)
+    body = re.sub(r"`[^`\n]+`", "", body)
+    body = re.sub(r"https?://\S+", "", body)
+    return body
+
+
 def sentences(text):
-    body = re.sub(r"\A---\n.*?\n---\n", "", text, flags=re.DOTALL)  # frontmatter out
+    body = _strip_non_prose(text)
     body = re.sub(r"^#.*$", "", body, flags=re.MULTILINE)      # headings out
     body = re.sub(r"^\s*[-*+]\s.*$", "", body, flags=re.MULTILINE)   # bullets are data
     body = re.sub(r"^\s*\d+[.)]\s.*$", "", body, flags=re.MULTILINE)  # numbered lists too
@@ -96,7 +106,8 @@ def sentences(text):
 
 
 def paragraphs(text):
-    return [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    body = _strip_non_prose(text)
+    return [p for p in re.split(r"\n\s*\n", body) if p.strip()]
 
 
 def _words(s):
@@ -172,11 +183,23 @@ def _statblock_fence_findings(path, text):
     return out
 
 
+def _locate_line(text, snippet):
+    """1-based line of `snippet` in `text`, or 1 when not found (never the
+    last line of the file via negative -1 slice)."""
+    if not snippet:
+        return 1
+    idx = text.find(snippet)
+    if idx < 0:
+        first_line = snippet.splitlines()[0].strip()
+        idx = text.find(first_line) if first_line else -1
+    return text[:idx].count("\n") + 1 if idx >= 0 else 1
+
+
 def structural_findings(path, text):
     """The rhythm checks Vale cannot express as regex."""
     findings, sents = [], sentences(text)
 
-    long = [(text[:text.find(s)].count("\n") + 1, s) for s in sents
+    long = [(_locate_line(text, s), s) for s in sents
             if len(_words(s)) > 35]
     for line, s in long:
         findings.append({"file": str(path), "line": line, "rule": "structural/long-sentence",
@@ -190,20 +213,20 @@ def structural_findings(path, text):
                              "level": "warning", "quote": f"{len(sents)} sentences",
                              "note": "sentence lengths too uniform (slop rhythm)"})
 
-    adverbs = [w for w in map(str.lower, _words(text))
+    prose_words = _words(_strip_non_prose(text))
+    adverbs = [w for w in map(str.lower, prose_words)
                if w.endswith("ly") and w not in _ADVERB_STOPLIST]
-    total = max(1, len(_words(text)))
+    total = max(1, len(prose_words))
     if len(adverbs) / total * 100 > 4:
         findings.append({"file": str(path), "line": 1, "rule": "structural/adverb-fog",
                          "level": "warning", "quote": f"{len(adverbs)} -ly adverbs",
                          "note": f"{len(adverbs) / total * 100:.1f}% of words — cap is 4%"})
 
-    paras = paragraphs(text)
-    epigram = [p for p in paras if sentences(p)
-               and len(_words(sentences(p)[-1])) <= 5]
-    if len(paras) >= 6 and len(epigram) / len(paras) > 0.3:
+    prose_paras = [p for p in paragraphs(text) if sentences(p)]
+    epigram = [p for p in prose_paras if len(_words(sentences(p)[-1])) <= 5]
+    if len(prose_paras) >= 6 and len(epigram) / len(prose_paras) > 0.3:
         findings.append({"file": str(path), "line": 1, "rule": "structural/epigram-cadence",
-                         "level": "suggestion", "quote": f"{len(epigram)}/{len(paras)} paragraphs",
+                         "level": "suggestion", "quote": f"{len(epigram)}/{len(prose_paras)} paragraphs",
                          "note": "too many paragraphs end on a short punch line"})
 
     for line_no, term, variant in canon_variants(text, load_canon()):
@@ -244,6 +267,8 @@ def canon_variants(text, terms):
 
 def vale_findings(paths):
     """Run the taste layer if the binary exists; return (findings, ran_bool)."""
+    if not paths:
+        return [], False
     binary = shutil.which("vale")
     if not binary:
         return ([{"file": str(p), "line": 1, "rule": "vale/skipped", "level": "suggestion",
@@ -251,21 +276,40 @@ def vale_findings(paths):
                  for p in paths][:1], False)
     cmd = [binary, "--config", str(ROOT / ".vale.ini"), "--output", "JSON",
            *[str(p.resolve()) for p in paths]]
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace")
     findings = []
     try:
         raw = json.loads(proc.stdout)
     except json.JSONDecodeError:
         return ([{"file": "?", "line": 1, "rule": "vale/error", "level": "suggestion",
-                  "quote": "", "note": proc.stderr[:200]}], True)
-    for fname, blocks in raw.items():
-        for _block, alerts in blocks.items():
+                  "quote": "", "note": (proc.stderr or proc.stdout)[:200]}], True)
+    if not isinstance(raw, dict):
+        return findings, True
+    for fname, entry in raw.items():
+        # Real `vale --output JSON` emits {filepath: [alert, ...]}; also
+        # tolerate legacy/mocked nested {filepath: {block: [alert, ...]}}.
+        if isinstance(entry, list):
+            alert_lists = [entry]
+        elif isinstance(entry, dict):
+            alert_lists = [v for v in entry.values() if isinstance(v, list)]
+        else:
+            continue
+        for alerts in alert_lists:
             for a in alerts:
-                findings.append({"file": fname, "line": a.get("Line", 1),
+                if not isinstance(a, dict):
+                    continue
+                sev = str(a.get("Severity") or a.get("Level") or "suggestion").lower()
+                if sev not in ("error", "warning", "suggestion"):
+                    sev = "suggestion"
+                line_val = a.get("Line", 1)
+                if not isinstance(line_val, int) or isinstance(line_val, bool) or line_val < 1:
+                    line_val = 1
+                findings.append({"file": str(fname), "line": line_val,
                                  "rule": f"vale/{a.get('Check') or a.get('Rule', '?')}",
-                                 "level": a.get("Level", "suggestion"),
-                                 "quote": a.get("Match", "")[:80],
-                                 "note": a.get("Message", "")})
+                                 "level": sev,
+                                 "quote": str(a.get("Match") or "")[:80],
+                                 "note": str(a.get("Message") or "")})
     return findings, True
 
 
@@ -539,69 +583,138 @@ def _complete(prompt, max_tokens=8192, max_budget=24576):
     return best
 
 
+def _render_prompt(template, mapping):
+    """Single-pass placeholder substitution so values in STATE or TEXT_A
+    cannot trigger expansion of later placeholders like {{TEXT}} or {{TEXT_B}}."""
+    pat = re.compile(
+        r"\{\{(" + "|".join(re.escape(k) for k in mapping) + r")\}\}")
+    return pat.sub(lambda m: mapping[m.group(1)], template)
+
+
+def _extract_json(raw, expect_object=False):
+    """Strip any trailing [truncated] marker and extract the first balanced
+    JSON array or object using JSONDecoder.raw_decode."""
+    cleaned = re.sub(r"\s*\[truncated\]\s*$", "", str(raw or ""))
+    dec = json.JSONDecoder()
+    openers = ("{",) if expect_object else ("[", "{")
+    for i, ch in enumerate(cleaned):
+        if ch not in openers:
+            continue
+        try:
+            obj, _end = dec.raw_decode(cleaned, i)
+            if expect_object and not isinstance(obj, dict):
+                continue
+            return obj, True
+        except json.JSONDecodeError:
+            continue
+    return None, False
+
+
 def llm_findings(prompt_file, state_text, text, source_file=None):
     """Fill {{STATE}}/{{TEXT}} placeholders, call the model, harvest JSON,
     and DECORATE each finding into the schema shape: the prompts ask the
     model only for {rule, quote, note, severity} — file/line/level are added
     here (line located from the quote's first occurrence in the audited
     text), so nothing the model says is discarded for missing bookkeeping."""
-    prompt = prompt_file.read_text(encoding="utf-8")
-    prompt = prompt.replace("{{STATE}}", state_text or "(none provided)").replace("{{TEXT}}", text)
+    prompt = _render_prompt(
+        prompt_file.read_text(encoding="utf-8"),
+        {"STATE": state_text or "(none provided)", "TEXT": text},
+    )
     raw = _complete(prompt + "\n\nReturn the JSON ONLY.")
-    m = re.search(r"\[.*\]|\{.*\}", raw, re.DOTALL)
-    if not m:
+    out, ok = _extract_json(raw)
+    if not ok:
         return [{"file": str(source_file or prompt_file.name), "line": 1,
                  "rule": f"prompts/{prompt_file.stem}",
                  "level": "suggestion", "quote": "", "note": "no JSON in response"}]
-    out = json.loads(m.group(0))
     items = out if isinstance(out, list) else [out]
-    return [_decorate(f, prompt_file, text, source_file) for f in items]
+    return [_decorate(f, prompt_file, text, source_file)
+            for f in items if isinstance(f, dict)]
 
 
 def _decorate(finding, prompt_file, text, source_file):
-    """Model shape {rule, quote, note, severity?} -> schema shape
-    {file, line, rule, level, quote, ...}. severity maps to level; unknown
-    severities fold to suggestion (validate would reject them)."""
-    out = dict(finding)
-    severity = out.pop("severity", None)
-    out["level"] = severity if severity in ("error", "warning", "suggestion") else "suggestion"
-    out["rule"] = "prompts/" + str(out.get("rule") or prompt_file.stem)
-    out["file"] = str(source_file or prompt_file.name)
-    quote = out.get("quote") or ""
+    """Model shape {rule, quote, note, severity?, rewrite?} -> strict schema
+    shape {file, line, rule, level, quote, note}. severity maps to level;
+    unknown severities fold to suggestion; optional rewrite folds into note
+    so findings always satisfy additionalProperties: false."""
+    severity = finding.get("severity")
+    level = severity if severity in ("error", "warning", "suggestion") else "suggestion"
+    raw_quote = finding.get("quote")
+    quote = raw_quote if isinstance(raw_quote, str) else (
+        "" if raw_quote is None else str(raw_quote))
+    raw_note = finding.get("note")
+    note = raw_note if isinstance(raw_note, str) else (
+        "" if raw_note is None else str(raw_note))
+    rewrite = finding.get("rewrite")
+    if isinstance(rewrite, str) and rewrite.strip():
+        note = f"{note} (rewrite: {rewrite.strip()})" if note else f"rewrite: {rewrite.strip()}"
     idx = text.find(quote) if quote else -1
-    out["line"] = text[:idx].count("\n") + 1 if idx >= 0 else 1
-    return out
+    return {
+        "file": str(source_file or prompt_file.name),
+        "line": text[:idx].count("\n") + 1 if idx >= 0 else 1,
+        "rule": "prompts/" + str(finding.get("rule") or prompt_file.stem),
+        "level": level,
+        "quote": quote,
+        "note": note,
+    }
 
 
-_SCHEMA_REQUIRED = None
+_SCHEMA_SPEC = None
+
+
+def _schema_spec():
+    """Load required keys, allowed properties, and additionalProperties from
+    schemas/findings.schema.json (items sub-schema)."""
+    global _SCHEMA_SPEC
+    if _SCHEMA_SPEC is None:
+        required = {"file", "line", "rule", "level", "quote"}
+        allowed = {"file", "line", "rule", "level", "quote", "note"}
+        additional = False
+        if SCHEMA_FILE.exists():
+            try:
+                schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
+                item_schema = schema.get("items") if isinstance(schema.get("items"), dict) else schema
+                if isinstance(item_schema.get("required"), list):
+                    required = set(item_schema["required"])
+                if isinstance(item_schema.get("properties"), dict):
+                    allowed = set(item_schema["properties"].keys())
+                if "additionalProperties" in item_schema:
+                    additional = bool(item_schema["additionalProperties"])
+            except (json.JSONDecodeError, OSError):
+                pass
+        _SCHEMA_SPEC = (required, allowed, additional)
+    return _SCHEMA_SPEC
 
 
 def _schema_required():
     """The required-keys list lives in schemas/findings.schema.json — the
-    schema file is the contract, not decoration. Falls back to the
-    hardcoded set if the file is missing."""
-    global _SCHEMA_REQUIRED
-    if _SCHEMA_REQUIRED is None:
-        required = {"file", "line", "rule", "level", "quote"}
-        if SCHEMA_FILE.exists():
-            try:
-                schema = json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
-                required = set(schema.get("required") or required)
-            except (json.JSONDecodeError, OSError):
-                pass
-        _SCHEMA_REQUIRED = required
-    return _SCHEMA_REQUIRED
+    schema file is the contract, not decoration."""
+    return _schema_spec()[0]
 
 
 def validate(finding):
-    """Schema check: required keys per schemas/findings.schema.json plus the
-    level enum."""
-    required = _schema_required()
+    """Schema check against schemas/findings.schema.json: required keys,
+    additionalProperties: false, level enum, integer line >= 1, and string
+    fields."""
+    if not isinstance(finding, dict):
+        return False, "finding must be a JSON object"
+    required, allowed, additional = _schema_spec()
     missing = required - set(finding)
     if missing:
         return False, f"missing keys: {sorted(missing)}"
+    if not additional:
+        extra = set(finding) - allowed
+        if extra:
+            return False, f"unexpected keys: {sorted(extra)}"
     if finding["level"] not in ("error", "warning", "suggestion"):
         return False, f"bad level: {finding['level']}"
+    line = finding["line"]
+    if isinstance(line, bool) or not isinstance(line, int) or line < 1:
+        return False, f"bad line: {line!r}"
+    for key in ("file", "rule", "quote"):
+        if not isinstance(finding.get(key), str):
+            return False, f"{key} must be a string"
+    if "note" in finding and not isinstance(finding["note"], str):
+        return False, "note must be a string"
     return True, ""
 
 
@@ -622,31 +735,36 @@ def discriminate(state_text, canon_path, decoy_paths):
     passage, B and C the generic decoys. Findings: the model picking a decoy
     is an error; low confidence is a warning (the canon passage may be slop)."""
     pf = PROMPTS_DIR / "discriminator.md"
-    prompt = pf.read_text(encoding="utf-8")
-    prompt = prompt.replace("{{STATE}}", state_text or "(none provided)")
+    mapping = {"STATE": state_text or "(none provided)"}
     for slot, p in zip(("TEXT_A", "TEXT_B", "TEXT_C"), [canon_path] + list(decoy_paths)):
-        text = read_text(p)
+        path_obj = pathlib.Path(p)
+        if not path_obj.is_file():
+            return [{"file": str(p), "line": 1, "rule": "prompts/discriminator",
+                     "level": "error", "quote": "",
+                     "note": f"file not found: {p}"}]
+        text = read_text(path_obj)
         if text is None:
             return [encoding_finding(p)]
-        prompt = prompt.replace("{{" + slot + "}}", text)
-    raw = _complete(prompt + "\n\nReturn the JSON ONLY.")
-    m = re.search(r"\{.*\}", raw, re.DOTALL)
-    if not m:
+        mapping[slot] = text
+    prompt = _render_prompt(pf.read_text(encoding="utf-8"), mapping)
+    try:
+        raw = _complete(prompt + "\n\nReturn the JSON ONLY.")
+    except Exception as e:  # noqa: BLE001 — degrade cleanly to a finding
+        return [{"file": str(canon_path), "line": 1, "rule": "prompts/discriminator",
+                 "level": "suggestion", "quote": "", "note": f"pass failed: {e}"}]
+    out, ok = _extract_json(raw, expect_object=True)
+    if not ok or not isinstance(out, dict):
         return [{"file": str(canon_path), "line": 1, "rule": "prompts/discriminator",
                  "level": "suggestion", "quote": "", "note": "no JSON in response"}]
-    try:
-        out = json.loads(m.group(0))
-    except json.JSONDecodeError as e:
-        return [{"file": str(canon_path), "line": 1, "rule": "prompts/discriminator",
-                 "level": "suggestion", "quote": "",
-                 "note": f"response was not valid JSON: {e}"}]
     choice = str(out.get("choice", "?")).upper()
     try:
         confidence = float(out.get("confidence", 0))
     except (TypeError, ValueError):
         confidence = 0.0
     cues_raw = out.get("cues", [])
-    cues = "; ".join(cues_raw if isinstance(cues_raw, list) else [str(cues_raw)])[:200]
+    cues = "; ".join(
+        str(c) for c in (cues_raw if isinstance(cues_raw, list) else [cues_raw])
+    )[:200]
     findings = []
     if choice != "A":
         findings.append({"file": str(canon_path), "line": 1,
@@ -668,7 +786,7 @@ def discriminate(state_text, canon_path, decoy_paths):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("paths", nargs="+")
+    ap.add_argument("paths", nargs="*")
     ap.add_argument("--state", help="world state yaml for the LLM passes")
     ap.add_argument("--out", default="findings")
     ap.add_argument("--llm", action="store_true", help="run the adversarial prompts")
@@ -676,6 +794,9 @@ def main(argv=None):
                     help="run the discriminator: the canon-adjacent passage plus "
                          "two generic decoys (paths relative to cwd)")
     args = ap.parse_args(argv)
+
+    if not args.discriminate and not args.paths:
+        ap.error("the following arguments are required: paths")
 
     state_text = None
     if args.state:
@@ -690,7 +811,7 @@ def main(argv=None):
     begin_run()  # one invocation is one metered run (LLM_MAX_CALLS, default 24)
 
     if args.discriminate:
-        findings = discriminate(state_text, *args.discriminate)
+        findings = discriminate(state_text, args.discriminate[0], args.discriminate[1:])
         good = [f for f in findings if validate(f)[0]]
         write_queue(pathlib.Path(args.out), good)
         print(f"discriminate: {len(good)} findings -> {args.out}/queue.md")

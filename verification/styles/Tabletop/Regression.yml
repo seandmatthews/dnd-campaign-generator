@@ -3,7 +3,7 @@ message: "Regression to the fantasy mean: '%s'. Say what THIS world's version is
 scope: sentence
 ignorecase: true
 level: error
-words:
+tokens:
   - ancient evil
   - it is said that
   - little did they know

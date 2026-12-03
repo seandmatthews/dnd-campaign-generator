@@ -1,6 +1,6 @@
 # 88 — Fix `verification/check.py` real Vale integration, `--discriminate` CLI crash, and LLM/prose checks
 
-**Status:** proposed
+**Status:** completed (2026-12-02)
 **Priority:** P1 — `vale_findings()` crashes on real Vale JSON and `Regression.yml` is inert; `--discriminate` crashes 100% of the time; `[truncated]` breaks LLM JSON parsing
 **Area:** `verification/check.py`, `verification/.vale.ini`, `verification/styles/Tabletop/Regression.yml`, `verification/prompts/specificity.md`, `verification/tests/test_check.py`
 **Found by:** adversarial review 2026-12-02
@@ -40,7 +40,18 @@
 
 ## Acceptance criteria
 
-- [ ] `vale_findings()` parses real Vale JSON (`{filepath: [{"Severity": "warning", "Check": ..., "Line": ..., "Match": ..., "Message": ...}]}`) and preserves `Severity`, `.vale.ini` sets `StylesPath = styles`, and `Regression.yml` uses `tokens:` — pinned by `verification/tests/test_check.py`
-- [ ] Running `python verification/check.py --discriminate canon.md d1.md d2.md` succeeds without requiring extra `paths` and without `TypeError` — pinned by `verification/tests/test_check.py`
-- [ ] `llm_findings()` cleanly parses valid JSON even when `_complete()` appends `\n\n[truncated]`, avoids placeholder cross-contamination, and `validate()` enforces `line >= 1` integer and allowed schema keys — pinned by `verification/tests/test_check.py`
-- [ ] `adverb-fog` ignores YAML frontmatter and code fences, and missing sentence substrings never report the last line of the file — pinned by `verification/tests/test_check.py`
+- [x] `vale_findings()` parses real Vale JSON (`{filepath: [{"Severity": "warning", "Check": ..., "Line": ..., "Match": ..., "Message": ...}]}`) and preserves `Severity`, `.vale.ini` sets `StylesPath = styles`, and `Regression.yml` uses `tokens:` — pinned by `verification/tests/test_check.py`
+- [x] Running `python verification/check.py --discriminate canon.md d1.md d2.md` succeeds without requiring extra `paths` and without `TypeError` — pinned by `verification/tests/test_check.py`
+- [x] `llm_findings()` cleanly parses valid JSON even when `_complete()` appends `\n\n[truncated]`, avoids placeholder cross-contamination, and `validate()` enforces `line >= 1` integer and allowed schema keys — pinned by `verification/tests/test_check.py`
+- [x] `adverb-fog` ignores YAML frontmatter and code fences, and missing sentence substrings never report the last line of the file — pinned by `verification/tests/test_check.py`
+
+## Implementation notes (2026-12-02)
+
+- `verification/.vale.ini`: added `StylesPath = styles`.
+- `verification/styles/Tabletop/Regression.yml`: changed `words:` to `tokens:`.
+- `verification/check.py`:
+  - Fixed `vale_findings()` to short-circuit on empty `paths`, pass `encoding="utf-8", errors="replace"`, parse real Vale JSON `{filepath: [alerts]}` (while also tolerating nested dict shapes), and read `Severity` (falling back to `Level`).
+  - Fixed `main()` to accept `paths` with `nargs="*"` (requiring non-empty `paths` only when `--discriminate` is unset) and call `discriminate(state_text, args.discriminate[0], args.discriminate[1:])`; hardened `discriminate()` for missing files, `_complete()` errors, and non-string `cues`.
+  - Added single-pass `_render_prompt()`, balanced `_extract_json()` (stripping trailing `[truncated]` markers), non-dict filtering in `llm_findings()`, strict `_decorate()` (stringifying `quote`/`note`, folding optional `rewrite` into `note`, emitting only schema-allowed keys), and full `findings.schema.json` `items` validation (`required`, `additionalProperties: false`, integer `line >= 1`, string fields).
+  - Added `_strip_non_prose()` and `_locate_line()` so `adverb-fog` ignores frontmatter/code fences/URLs, `epigram-cadence` uses prose paragraphs as its denominator, and missing sentence substrings never report the last line of the file.
+- Verified with `verification/tests/test_check.py` and `studio/tests/test_statblock_fence.py` (13 passed).

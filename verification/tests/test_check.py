@@ -142,20 +142,30 @@ ok("required keys loaded from findings.schema.json",
    check._schema_required() == {"file", "line", "rule", "level", "quote"},
    str(check._schema_required()))
 
-# --- vale alert key: Check (2.x/3.x) with Rule fallback --------------------
+# --- vale alert key: real Vale JSON shape + Check/Rule + Severity ----------
 import subprocess as _sp
-vale_json = '{"file.md": {"path": [{"Line": 4, "Check": "Tabletop.Regression", "Level": "warning", "Match": "ancient evil", "Message": "no"}]}}'
+vale_json = '{"file.md": [{"Line": 4, "Check": "Tabletop.Regression", "Severity": "warning", "Match": "ancient evil", "Message": "no \u2014 say what this world calls it"}]}'
 saved_which, saved_run = check.shutil.which, check.subprocess.run
 check.shutil.which = lambda name: "/fake/vale"
-check.subprocess.run = lambda *a, **k: _sp.CompletedProcess(a[0], 0, vale_json, "")
+vale_run_kwargs = {}
+def _fake_vale_run(*a, **k):
+    vale_run_kwargs.clear()
+    vale_run_kwargs.update(k)
+    return _sp.CompletedProcess(a[0], 0, vale_json, "")
+check.subprocess.run = _fake_vale_run
 try:
     vfindings, ran = check.vale_findings([pathlib.Path("file.md")])
 finally:
     check.shutil.which, check.subprocess.run = saved_which, saved_run
 ok("vale ran in fake mode", ran)
+ok("vale subprocess uses utf-8 encoding",
+   vale_run_kwargs.get("encoding") == "utf-8" and vale_run_kwargs.get("errors") == "replace",
+   str(vale_run_kwargs))
 ok("vale rule id read from Check key",
    any(x["rule"] == "vale/Tabletop.Regression" for x in vfindings), str(vfindings))
-old_json = vale_json.replace('"Check": "Tabletop.Regression"', '"Rule": "Tabletop.Regression"')
+ok("vale Severity preserved as level",
+   any(x["level"] == "warning" for x in vfindings), str(vfindings))
+old_json = '{"file.md": {"path": [{"Line": 4, "Rule": "Tabletop.Regression", "Level": "error", "Match": "ancient evil", "Message": "no"}]}}'
 check.shutil.which = lambda name: "/fake/vale"
 check.subprocess.run = lambda *a, **k: _sp.CompletedProcess(a[0], 0, old_json, "")
 try:
@@ -163,7 +173,14 @@ try:
 finally:
     check.shutil.which, check.subprocess.run = saved_which, saved_run
 ok("older vale Rule key still works",
-   any(x["rule"] == "vale/Tabletop.Regression" for x in vfindings_old), str(vfindings_old))
+   any(x["rule"] == "vale/Tabletop.Regression" and x["level"] == "error" for x in vfindings_old),
+   str(vfindings_old))
+ok("vale_findings short-circuits on empty paths", check.vale_findings([]) == ([], False))
+ok(".vale.ini defines StylesPath = styles",
+   "StylesPath = styles" in (check.ROOT / ".vale.ini").read_text(encoding="utf-8"))
+reg_yml = (check.ROOT / "styles" / "Tabletop" / "Regression.yml").read_text(encoding="utf-8")
+ok("Regression.yml uses tokens: instead of words:",
+   "\ntokens:" in reg_yml and "\nwords:" not in reg_yml)
 
 # --- statblock fences (ticket 49) -----------------------------------------
 fenced = ("The ferryman watches the quay.\n\n"
@@ -309,6 +326,88 @@ with _tmp.TemporaryDirectory() as td:
 
 
 print()
+# --- Ticket 88: --discriminate CLI, [truncated] JSON, schema & prose fixes -
+with _tmp.TemporaryDirectory() as td:
+    tdir = pathlib.Path(td)
+    canon_p = tdir / "canon.md"
+    d1_p = tdir / "d1.md"
+    d2_p = tdir / "d2.md"
+    canon_p.write_text("Sera audited the Salt Quay ledger.", encoding="utf-8")
+    d1_p.write_text("A mysterious figure entered the tavern.", encoding="utf-8")
+    d2_p.write_text("Dark forces gathered beyond the hills.", encoding="utf-8")
+    out_dir = tdir / "disc-out"
+
+    saved_complete = check._complete
+    captured_prompts = []
+
+    def fake_complete_disc(prompt, *a, **k):
+        captured_prompts.append(prompt)
+        return '{"choice": "A", "confidence": 0.9, "cues": ["Salt Quay", 42]}\n\n[truncated]'
+
+    check._complete = fake_complete_disc
+    try:
+        rc = check.main(["--discriminate", str(canon_p), str(d1_p), str(d2_p),
+                         "--out", str(out_dir)])
+    finally:
+        check._complete = saved_complete
+    ok("--discriminate runs without extra paths and without TypeError",
+       rc == 0 and (out_dir / "findings.json").is_file())
+    if (out_dir / "findings.json").is_file():
+        df = _json.loads((out_dir / "findings.json").read_text(encoding="utf-8"))
+        ok("--discriminate writes validated finding",
+           len(df) == 1 and df[0]["level"] == "suggestion", str(df))
+
+    # llm_findings with [truncated], placeholder injection, rewrite + non-string quote
+    pf = check.PROMPTS_DIR / "specificity.md"
+    captured_prompts.clear()
+
+    def fake_complete_llm(prompt, *a, **k):
+        captured_prompts.append(prompt)
+        return ('[{"rule": "specificity", "quote": "Generic line.", '
+                '"rewrite": "Sera signed the Salt Quay writ.", '
+                '"note": "anchored", "severity": "warning"}, '
+                '{"rule": "specificity", "quote": 123, "note": "num quote", "severity": "warning"}, '
+                '"stray-non-dict"]\n\n[truncated]')
+
+    check._complete = fake_complete_llm
+    try:
+        lf = check.llm_findings(
+            pf, state_text="marker {{TEXT}} in state",
+            text="Line one.\nGeneric line.\n", source_file="ch.md")
+    finally:
+        check._complete = saved_complete
+    ok("llm_findings parses JSON despite trailing [truncated] and non-dict element",
+       len(lf) == 2 and lf[0]["line"] == 2 and "rewrite:" in lf[0]["note"], str(lf))
+    ok("llm_findings decorated results pass strict validate()",
+       all(check.validate(x)[0] for x in lf), str(lf))
+    ok("single-pass prompt rendering prevents {{TEXT}} injection via STATE",
+       captured_prompts and "marker {{TEXT}} in state" in captured_prompts[0],
+       captured_prompts[0][:200] if captured_prompts else "")
+
+# strict schema validation: line >= 1 int, no bool, no extra keys
+ok("validate rejects line=0", not check.validate(dict(good, line=0))[0])
+ok("validate rejects line=True (bool)", not check.validate(dict(good, line=True))[0])
+ok("validate rejects line='3' (str)", not check.validate(dict(good, line="3"))[0])
+ok("validate rejects additionalProperties", not check.validate(dict(good, extra_key="x"))[0])
+
+# adverb-fog ignores YAML frontmatter and code fences; missing substring never reports last line
+fm_code_doc = (
+    "---\n"
+    "note: quickly silently suddenly deliberately carefully slowly surely\n"
+    "---\n\n"
+    "```yaml\n"
+    "adverbs: quickly silently suddenly deliberately carefully slowly surely\n"
+    "```\n\n"
+    "The watch locked the iron quay gate at dusk and went home to supper.\n"
+    "Line nine.\n"
+    "Line ten.\n"
+)
+f_fm = check.structural_findings(pathlib.Path("fm.md"), fm_code_doc)
+ok("adverb-fog ignores frontmatter and code fences",
+   not any(x["rule"] == "structural/adverb-fog" for x in f_fm), str(f_fm))
+ok("_locate_line never reports last line on missing substring",
+   check._locate_line(fm_code_doc, "does not exist anywhere") == 1)
+
 if FAILED:
     print(f"{len(FAILED)} test(s) failed: {FAILED}")
     sys.exit(1)
