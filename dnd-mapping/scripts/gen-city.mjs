@@ -73,10 +73,11 @@ const usage = (code) => {
 const dicts = (list) => (Array.isArray(list) ? list.filter((el) => el && typeof el === "object") : []);
 
 async function loadWorld(path) {
-  const text = await readFile(path, "utf8");
+  const raw = await readFile(path, "utf8");
+  const text = raw.replace(/^\uFEFF/, "");
   const world = { source: path, cells: null, biomes: [], features: [] };
 
-  if (text.startsWith("{")) {
+  if (text.trimStart().startsWith("{")) {
     // FMG full JSON export or headless dump: {info, settings, pack, ...}
     const data = JSON.parse(text);
     Object.assign(world, {
@@ -210,7 +211,9 @@ const routeId = (route) => {
  *   generateSettlement call, kept for params.yaml).
  */
 function deriveRoadBearings(burg, burgs, routes, { includeSearoutes }) {
-  const cellToBurg = new Map(burgs.map((b) => [b.cell, b]));
+  const cellToBurg = new Map(
+    burgs.filter((b) => b.cell !== undefined && b.cell !== null).map((b) => [b.cell, b]),
+  );
   const found = new Map(); // neighbor burg i -> entry (best class wins)
   for (const route of routes) {
     if (includeSearoutes === false && route.group === "searoutes") continue;
@@ -253,39 +256,60 @@ function deriveRoadBearings(burg, burgs, routes, { includeSearoutes }) {
 }
 
 /**
- * Bearing to the nearest open-ocean cell (JSON dumps only: pack.cells.p
- * poles, pack.cells.t water flags, pack.features to exclude lakes). Returns
- * null when the dump has no cell arrays (.map saves) or no ocean found.
+ * Bearing to the nearest open-ocean cell (JSON dumps only — supports both
+ * columnar pack.cells.{p,t,f} and browser full JSON per-cell array
+ * pack.cells = [{i, p, t, f, biome}, ...]). Returns null when the dump has
+ * no cell data (.map saves) or no ocean found.
  */
 function deriveOceanBearing(world, burg) {
-  const t = world.cells?.t;
-  const p = world.cells?.p;
-  if (!t || !p || t[burg.cell] === undefined) return null;
+  const cells = world.cells;
+  if (!cells) return null;
   const lakes = new Set(
     world.features.filter((f) => f.type === "lake").map((f) => f.i),
   );
   let best = null;
-  // cells.t may be an array OR a typed array serialized as a plain object
-  // with numeric keys (t.length undefined) — iterate whichever it is.
-  const cellIds = Array.isArray(t) ? t.keys() : Object.keys(t).map(Number);
-  for (const c of cellIds) {
-    if (t[c] !== -1) continue; // land
-    const f = world.cells.f?.[c];
-    if (f !== undefined && lakes.has(f)) continue; // lakes are not the ocean
-    const pole = p[c];
-    if (!pole) continue;
-    const d = Math.hypot(pole[0] - burg.x, pole[1] - burg.y);
-    if (d > 0.5 && (!best || d < best.d)) best = { d, pole };
+  if (Array.isArray(cells)) {
+    const burgCell = cells.find((c) => c && c.i === burg.cell);
+    if (!burgCell || burgCell.t === undefined) return null;
+    for (const c of cells) {
+      if (!c || c.t !== -1) continue; // land
+      if (c.f !== undefined && lakes.has(c.f)) continue; // lakes are not ocean
+      const pole = c.p;
+      if (!Array.isArray(pole) || pole.length < 2) continue;
+      const d = Math.hypot(pole[0] - burg.x, pole[1] - burg.y);
+      if (d > 0.5 && (!best || d < best.d)) best = { d, pole };
+    }
+  } else {
+    const t = cells.t;
+    const p = cells.p;
+    if (!t || !p || t[burg.cell] === undefined) return null;
+    // cells.t may be an array OR a typed array serialized as a plain object
+    // with numeric keys (t.length undefined) — iterate whichever it is.
+    const cellIds = Array.isArray(t) ? t.keys() : Object.keys(t).map(Number);
+    for (const c of cellIds) {
+      if (t[c] !== -1) continue; // land
+      const f = cells.f?.[c];
+      if (f !== undefined && lakes.has(f)) continue; // lakes are not the ocean
+      const pole = p[c];
+      if (!pole) continue;
+      const d = Math.hypot(pole[0] - burg.x, pole[1] - burg.y);
+      if (d > 0.5 && (!best || d < best.d)) best = { d, pole };
+    }
   }
   if (!best) return null;
   return { bearing: bearingDeg(burg.x, burg.y, best.pole[0], best.pole[1]), distance: Math.round(best.d * 10) / 10 };
 }
 
-/** Burg biome: cell's biome name from JSON dumps; port fallback 'coastal'
- * (what the worked example used); otherwise omitted → settlemaker's
- * temperate default. */
+/** Burg biome: cell's biome name from JSON dumps (columnar or per-cell array);
+ * port fallback 'coastal' (what the worked example used); otherwise omitted
+ * → settlemaker's temperate default. */
 function deriveBiome(world, burg, isPort) {
-  const biomeId = world.cells?.biome?.[burg.cell];
+  let biomeId;
+  if (Array.isArray(world.cells)) {
+    biomeId = world.cells.find((c) => c && c.i === burg.cell)?.biome;
+  } else {
+    biomeId = world.cells?.biome?.[burg.cell];
+  }
   const name = world.biomes.find((b) => b.i === biomeId)?.name;
   if (name && name.toLowerCase() !== "marine") return name;
   return isPort ? "coastal" : null;
@@ -434,6 +458,7 @@ if (!Number.isFinite(numeric)) {
 }
 
 const settlemaker = await import(pathToFileURL(join(ROOT, "tools", "settlemaker", "dist", "index.js")).href);
+const settlemakerVersion = await readSettlemakerVersion();
 const result = settlemaker.generateSettlement(record, { seed });
 
 const slug = slugify(burg.name);
@@ -442,7 +467,7 @@ await writeFile(join(opt.out, `${slug}.svg`), result.svg);
 await writeFile(join(opt.out, `${slug}.geojson`), JSON.stringify(result.geojson, null, 2));
 await writeFile(
   join(opt.out, "params.yaml"),
-  paramsYaml({ world, burg, record, roadEntries, seed, result, oceanSource }),
+  paramsYaml({ world, burg, record, roadEntries, seed, result, oceanSource, settlemakerVersion }),
 );
 
 console.log(`burg: ${burg.name} (i=${burg.i}) — pop ${population.toLocaleString("en-US")}${isPort ? ", port" : ""}`);

@@ -1,6 +1,6 @@
 # 87 — Fix mapping pipeline geometry, provenance, FMG parser crashes, and test assertions
 
-**Status:** proposed
+**Status:** completed (2026-12-03)
 **Priority:** P2 — `gen-city.mjs` writes `settlemaker_version: "undefined"`; `battlemap.py` emits floating doors and blocked cave entrances; `import_fmg.py` has OOM DoS and null-field crashes; mapping tests silently pass under pytest
 **Area:** `dnd-mapping/scripts/gen-city.mjs`, `dnd-mapping/scripts/render-scene-png.mjs`, `dnd-mapping/src/battlemap.py`, `dnd-mapping/src/import_fmg.py`, `dnd-mapping/tests/test_battlemap.py`, `dnd-mapping/tests/test_uvtt_contract.py`
 **Found by:** adversarial review 2026-12-02
@@ -40,7 +40,15 @@
 
 ## Acceptance criteria
 
-- [ ] `gen-city.mjs` writes the real `settlemaker` package version (never `"undefined"`) and computes ocean bearing & biome from array-shaped browser full JSON exports — pinned by `dnd-mapping/tests/test_provenance.py::test_gen_city_emits_real_settlemaker_version`
-- [ ] Dungeon doors lie on breached wall lines (zero gap), cave entrance has a wall breach for its portal, `gen_cave()` never crashes on sparse seeds, non-70 `pixels_per_grid` renders & wraps consistently, and `_png_size()` rejects truncated/non-PNG files — pinned by `dnd-mapping/tests/test_battlemap.py` and `dnd-mapping/tests/test_uvtt_contract.py`
-- [ ] `import_fmg.py` handles sparse huge cell indices without OOM, UTF-8 BOM JSON, explicit JSON `null` fields, seedless JSON (no `"None"`), and distinct-content collision widening — pinned by `dnd-mapping/tests/test_import_fmg.py`
-- [ ] `test_battlemap.py` and `test_uvtt_contract.py` actually fail under `pytest` when an `ok()` assertion is false — verified by unit check
+- [x] `gen-city.mjs` writes the real `settlemaker` package version (never `"undefined"`) and computes ocean bearing & biome from array-shaped browser full JSON exports — pinned by `dnd-mapping/tests/test_provenance.py::test_gen_city_emits_real_settlemaker_version`
+- [x] Dungeon doors lie on breached wall lines (zero gap), cave entrance has a wall breach for its portal, `gen_cave()` never crashes on sparse seeds, non-70 `pixels_per_grid` renders & wraps consistently, and `_png_size()` rejects truncated/non-PNG files — pinned by `dnd-mapping/tests/test_battlemap.py` and `dnd-mapping/tests/test_uvtt_contract.py`
+- [x] `import_fmg.py` handles sparse huge cell indices without OOM, UTF-8 BOM JSON, explicit JSON `null` fields, seedless JSON (no `"None"`), and distinct-content collision widening — pinned by `dnd-mapping/tests/test_import_fmg.py`
+- [x] `test_battlemap.py` and `test_uvtt_contract.py` actually fail under `pytest` when an `ok()` assertion is false — verified by unit check
+
+## Implementation notes (2026-12-03)
+
+- `dnd-mapping/scripts/gen-city.mjs`: called `await readSettlemakerVersion()` and passed `settlemakerVersion` into `paramsYaml()`; added support for array-shaped browser full JSON `world.cells` in `deriveOceanBearing()` and `deriveBiome()`; stripped UTF-8 BOM + leading whitespace before `{` check; filtered burgs missing `cell` out of `cellToBurg`.
+- `dnd-mapping/scripts/render-scene-png.mjs`: replaced `pnpm` guidance with `python setup-tools.py` / `npm install --no-save`; anchored SVG width/height extraction strictly to the opening `<svg ...>` tag.
+- `dnd-mapping/src/battlemap.py`: added `_door_position()` to place dungeon doors directly on breached wall edges; added `omit_edges` to `_cell_walls()`/`_floor_features()` so `gen_cave()` leaves a real wall breach at the entrance portal; added deterministic retry + central-cavern fallback in `gen_cave()` so sparse seeds never crash; derived render/wrap scale from `scene["pixels_per_grid"]` and `scene["meters_per_grid"]`; validated PNG signature/IHDR/length in `_png_size()`; escaped all SVG attributes via `xt()` and assigned unique light gradient IDs; defaulted empty UVTT slugs to `"scene"`; rejected empty `--name` and `--rooms < 1`; aligned `gen_camp()` rect to exact grid meters; guarded `extract()` against empty harbour buildings and clamped negative Y coordinates.
+- `dnd-mapping/src/import_fmg.py`: replaced dense `range(max + 1)` with sparse `dict` in `_cell_centers()` plus vertex validation; read UTF-8 BOM with `utf-8-sig` + `lstrip()` check; guarded `< 2`-line `.map` files and added structural `.map` section matching for pretty-printed JSON and renamed religion 0; guarded explicit JSON `null` fields across `summarize()`; emitted `""` instead of `"None"` for absent seeds; widened colliding filenames using a content hash (`text`) rather than `seed` alone.
+- `dnd-mapping/tests/test_battlemap.py`, `test_uvtt_contract.py`, `test_provenance.py`, `test_import_fmg.py`: made `ok()` raise `AssertionError` under `pytest` and added regression tests covering every AC. All direct runs and `pytest` runs pass (16/16 in pytest).

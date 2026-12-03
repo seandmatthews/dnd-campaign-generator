@@ -32,6 +32,8 @@ def ok(name, cond, detail=""):
     print(f"  {name}: {'OK' if cond else 'FAIL ' + detail}")
     if not cond:
         FAILED.append(name)
+        if "pytest" in sys.modules:
+            raise AssertionError(f"{name}: {detail}")
 
 
 class _FakeProc:
@@ -171,6 +173,67 @@ def test_setup_tools_detects_a_stale_runner(tmp):
        not setup_tools.fmg_runner_stale(tree))
 
 
+def test_gen_city_emits_real_settlemaker_version():
+    """Ticket 87: gen-city.mjs must call readSettlemakerVersion() and pass
+    settlemakerVersion to paramsYaml() (never emitting "undefined"), and
+    deriveOceanBearing/deriveBiome must handle browser full JSON array-shaped
+    pack.cells + UTF-8 BOM."""
+    src = (MAP / "scripts" / "gen-city.mjs").read_text(encoding="utf-8")
+    ok("gen-city.mjs calls readSettlemakerVersion()",
+       "await readSettlemakerVersion()" in src)
+    ok("gen-city.mjs passes settlemakerVersion into paramsYaml()",
+       "paramsYaml({ world, burg, record, roadEntries, seed, result, oceanSource, settlemakerVersion })" in src)
+    ok("gen-city.mjs supports array-shaped world.cells in deriveOceanBearing/deriveBiome",
+       "Array.isArray(cells)" in src and "Array.isArray(world.cells)" in src)
+
+    # If settlemaker + node are installed locally, run gen-city.mjs end-to-end
+    # against a browser-full-JSON fixture with UTF-8 BOM and array-shaped cells.
+    sm_dist = MAP / "tools" / "settlemaker" / "dist" / "index.js"
+    sm_pkg = MAP / "tools" / "settlemaker" / "package.json"
+    if sm_dist.exists() and sm_pkg.exists():
+        expected_ver = json.loads(sm_pkg.read_text(encoding="utf-8"))["version"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = pathlib.Path(tmp)
+            dump = {
+                "info": {"seed": "424242", "mapName": "BrowserWorld", "version": "1.99"},
+                "pack": {
+                    "burgs": [
+                        0,
+                        {"i": 1, "name": "Saltport", "x": 100, "y": 100, "cell": 1,
+                         "population": 12.5, "port": 1, "walls": 1, "plaza": 1},
+                    ],
+                    "routes": [],
+                    "biomes": [{"i": 0, "name": "Marine"}, {"i": 5, "name": "Temperate deciduous forest"}],
+                    "features": [{"i": 1, "type": "ocean"}],
+                    # Browser full JSON: pack.cells is an ARRAY of cell dicts
+                    "cells": [
+                        {"i": 0, "t": -1, "f": 1, "p": [100, 120], "biome": 0},  # due south (180)
+                        {"i": 1, "t": 1, "f": 2, "p": [100, 100], "biome": 5},
+                        {"i": 2, "t": -1, "f": 1, "p": [110, 100], "biome": 0},  # due east (90), closer!
+                    ],
+                },
+            }
+            world_file = tmp_p / "browser-bom.json"
+            world_file.write_bytes(b"\xef\xbb\xbf  " + json.dumps(dump).encode("utf-8"))
+            out_dir = tmp_p / "out"
+            proc = subprocess.run(
+                ["node", str(MAP / "scripts" / "gen-city.mjs"),
+                 "--world", str(world_file), "--burg", "Saltport", "--out", str(out_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            ok("gen-city.mjs succeeds on BOM browser JSON with array cells",
+               proc.returncode == 0, proc.stderr or proc.stdout)
+            if proc.returncode == 0:
+                params = (out_dir / "params.yaml").read_text(encoding="utf-8")
+                ok("params.yaml carries real settlemaker_version (never undefined)",
+                   f'settlemaker_version: "{expected_ver}"' in params
+                   and '"undefined"' not in params, params[:400])
+                ok("browser array cells derive nearest ocean bearing (90 deg east)",
+                   "ocean_bearing: 90" in params, params)
+                ok("browser array cells derive burg biome",
+                   'biome: "Temperate deciduous forest"' in params, params)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
         for fn in [test_checkout_version_stamps_from_git_describe,
@@ -180,7 +243,8 @@ if __name__ == "__main__":
                    test_setup_tools_detects_a_stale_runner]:
             fn(d)
     for fn in [test_headless_runner_stamps_from_the_checkout,
-               test_gencity_params_stamp_settlemaker_from_the_checkout]:
+               test_gencity_params_stamp_settlemaker_from_the_checkout,
+               test_gen_city_emits_real_settlemaker_version]:
         fn()
     print()
     if FAILED:

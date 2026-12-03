@@ -162,10 +162,34 @@ def test_the_contract_refuses_both_2026_10_20_bugs():
            str(conv["skipped"]))
 
 
+def test_non_70_ppg_scene_satisfies_atlas_contract():
+    """Ticket 87: a scene with non-70 pixels_per_grid (100px) renders, wraps,
+    and imports cleanly with derived cell_size == 100."""
+    with tempfile.TemporaryDirectory() as tmp:
+        battlemap.SITES_DIR = pathlib.Path(tmp)
+        battlemap.SCENE_DIR = battlemap.SITES_DIR / "contract-100px"
+        battlemap.SCENE_FILE = battlemap.SCENE_DIR / "scene.json"
+        battlemap.gen_dungeon("20261023", "contract-100px", 4)
+        scene = json.loads(battlemap.SCENE_FILE.read_text(encoding="utf-8"))
+        scene["pixels_per_grid"] = 100
+        battlemap.SCENE_FILE.write_text(json.dumps(scene), encoding="utf-8")
+        battlemap.render()
+        w = int(round(scene["grids"]["x"] * 100))
+        h = int(round(scene["grids"]["y"] * 100))
+        battlemap.SCENE_DIR.joinpath("scene.png").write_bytes(tb.tiny_png(w, h))
+        battlemap.wrap()
+        uvtt_file = next(battlemap.SCENE_DIR.glob("*.uvtt"))
+        assert_consumer_contract("dungeon-100px", scene, uvtt_file)
+        conv = atlas.convert(atlas.parse_uvtt(uvtt_file))
+        ok("100px/grid scene derives cell_size == 100",
+           abs(conv["cell_size"] - 100.0) < 0.01, f"cell_size={conv['cell_size']}")
+
+
 if __name__ == "__main__":
     test_dungeon_survives_the_atlas_importer()
     test_cave_entrance_survives_the_atlas_importer()
     test_the_contract_refuses_both_2026_10_20_bugs()
+    test_non_70_ppg_scene_satisfies_atlas_contract()
     if FAILED:
         print(f"FAILED: {', '.join(FAILED)}")
         sys.exit(1)

@@ -82,6 +82,8 @@ def extract():
     buildings = [f for f in g["features"]
                  if f["properties"].get("layer") == "building"
                  and f["properties"].get("wardType") == "harbour"]
+    if not buildings:
+        raise ValueError("no harbour buildings found in GeoJSON")
 
     def centroid(poly):
         xs = [p[0] for p in poly]
@@ -95,7 +97,7 @@ def extract():
 
     # Quay-strip scene: the warehouses' seaward walls line the top ~10 m,
     # then cobblestone, then the sea. The buildings' northern bulk is
-    # intentionally off-map — this is an exterior scene, not a district map.
+    # clamped at y=0 so walls stay on-canvas.
     scene_w_grids, scene_h_grids = 46, 30
     w_m = scene_w_grids * METERS_PER_GRID
     h_m = scene_h_grids * METERS_PER_GRID
@@ -105,7 +107,8 @@ def extract():
     y0 = max(ys) - quay_top_m / METERS_PER_UNIT
 
     def to_m(pts):
-        return [[round((px - x0) * METERS_PER_UNIT, 2), round((py - y0) * METERS_PER_UNIT, 2)]
+        return [[round((px - x0) * METERS_PER_UNIT, 2),
+                 max(0.0, round((py - y0) * METERS_PER_UNIT, 2))]
                 for px, py in pts]
 
     feats = []
@@ -215,10 +218,13 @@ def _ground_rect(w_m, h_m, label, color=None):
     return ground
 
 
-def _cell_walls(cells, cols, rows):
+def _cell_walls(cells, cols, rows, omit_edges=None):
     """Wall rectangles around every edge between floor and non-floor cells,
-    collinear runs merged into single rings. Returns [ [(x,y)...] ] in meters."""
+    collinear runs merged into single rings. Returns [ [(x,y)...] ] in meters.
+    `omit_edges` is an optional set of (kind, fixed, pos) tuples (e.g.
+    ('top', y, x)) to leave open as a doorway breach."""
     T = 0.25  # wall thickness (m)
+    omitted = omit_edges or set()
     # h_edges ride (kind, y, x) — runs() groups by the SECOND element and
     # the consumer reads it as the fixed axis; grouping a horizontal edge
     # by its X used to lay every horizontal wall run at a Y taken from a
@@ -230,13 +236,13 @@ def _cell_walls(cells, cols, rows):
         for x in range(cols):
             if not cells[y][x]:
                 continue
-            if y == 0 or not cells[y - 1][x]:
+            if (y == 0 or not cells[y - 1][x]) and ("top", y, x) not in omitted:
                 h_edges.append(("top", y, x))
-            if y == rows - 1 or not cells[y + 1][x]:
+            if (y == rows - 1 or not cells[y + 1][x]) and ("bot", y, x) not in omitted:
                 h_edges.append(("bot", y, x))
-            if x == 0 or not cells[y][x - 1]:
+            if (x == 0 or not cells[y][x - 1]) and ("lef", x, y) not in omitted:
                 v_edges.append(("lef", x, y))
-            if x == cols - 1 or not cells[y][x + 1]:
+            if (x == cols - 1 or not cells[y][x + 1]) and ("rig", x, y) not in omitted:
                 v_edges.append(("rig", x, y))
 
     def runs(edges):
@@ -268,7 +274,8 @@ def _cell_walls(cells, cols, rows):
     return rings
 
 
-def _floor_features(cells, cols, rows, floor_color="#6b6459", wall_color="#2e2b28"):
+def _floor_features(cells, cols, rows, floor_color="#6b6459", wall_color="#2e2b28",
+                    omit_edges=None):
     feats = []
     for y in range(rows):
         for x in range(cols):
@@ -277,7 +284,7 @@ def _floor_features(cells, cols, rows, floor_color="#6b6459", wall_color="#2e2b2
                               "at": [(x + 0.5) * METERS_PER_GRID, (y + 0.5) * METERS_PER_GRID],
                               "w": METERS_PER_GRID, "h": METERS_PER_GRID,
                               "color": floor_color, "label": "floor", "blocks": False})
-    for ring in _cell_walls(cells, cols, rows):
+    for ring in _cell_walls(cells, cols, rows, omit_edges=omit_edges):
         feats.append({"kind": "wall", "polygon": ring, "walls": True,
                       "color": wall_color, "label": "rock"})
     return feats
@@ -306,7 +313,24 @@ def _door_cell(acy, acx, bx, by, bw, bh, bcx, bcy):
     return edge_x, edge_y, 0
 
 
+def _door_position(acy, acx, bx, by, bw, bh, bcx, bcy, mpg=METERS_PER_GRID):
+    """Exact door center [x_m, y_m] and angle on the breached wall edge of
+    room B (ticket 87). Placing the center on the cell boundary rather than
+    half a grid square inside the room seals the wall gap cleanly with zero
+    gap between the wall line and the door leaf."""
+    edge_x, edge_y, angle = _door_cell(acy, acx, bx, by, bw, bh, bcx, bcy)
+    if angle == 0:
+        # horizontal wall: top edge of room B is y = by * mpg, bottom is (by + bh) * mpg
+        wall_y = by * mpg if edge_y == by else (by + bh) * mpg
+        return [(edge_x + 0.5) * mpg, wall_y], angle
+    # vertical wall: left edge of room B is x = bx * mpg, right is (bx + bw) * mpg
+    wall_x = bx * mpg if edge_x == bx else (bx + bw) * mpg
+    return [wall_x, (edge_y + 0.5) * mpg], angle
+
+
 def gen_dungeon(seed="1", name="dungeon", n_rooms=7):
+    if n_rooms < 1:
+        raise ValueError(f"n_rooms must be >= 1, got {n_rooms}")
     rng = random.Random(seed)
     cols, rows = 42, 28
     cells = [[False] * cols for _ in range(rows)]
@@ -337,8 +361,8 @@ def gen_dungeon(seed="1", name="dungeon", n_rooms=7):
         acx, acy = ax + aw // 2, ay + ah // 2
         bcx, bcy = bx + bw // 2, by + bh // 2
         carve(acx, acy, bcx, bcy)
-        edge_x, edge_y, angle = _door_cell(acy, acx, bx, by, bw, bh, bcx, bcy)
-        doors.append({"at": [(edge_x + 0.5) * METERS_PER_GRID, (edge_y + 0.5) * METERS_PER_GRID],
+        pos, angle = _door_position(acy, acx, bx, by, bw, bh, bcx, bcy)
+        doors.append({"at": pos,
                       "width_m": 1.8, "angle": angle,
                       # closed:true is the honest initial state of a keyed
                       # dungeon door — and the only thing Atlas ever places:
@@ -365,9 +389,8 @@ def gen_dungeon(seed="1", name="dungeon", n_rooms=7):
     print(f"dungeon '{name}': {len(rooms)} rooms, {len(doors)} doors -> {out}")
 
 
-def gen_cave(seed="1", name="cave"):
-    rng = random.Random(seed)
-    cols, rows = 46, 30
+def _cave_cavity(seed_val, cols, rows):
+    rng = random.Random(seed_val)
     grid = [[True if rng.random() < 0.44 else False for _ in range(cols)] for _ in range(rows)]
     for _ in range(4):  # cellular automata smoothing: rock if <5 floor neighbours
         nxt = [[False] * cols for _ in range(rows)]
@@ -377,7 +400,6 @@ def gen_cave(seed="1", name="cave"):
                         for xx in range(max(0, x - 1), min(cols, x + 2)))
                 nxt[y][x] = n >= 5
         grid = nxt
-    # keep the largest connected floor region
     seen = [[False] * cols for _ in range(rows)]
     best = []
     for y in range(rows):
@@ -395,13 +417,33 @@ def gen_cave(seed="1", name="cave"):
                             stack.append((nx, ny))
                 if len(region) > len(best):
                     best = region
+    return best
+
+
+def gen_cave(seed="1", name="cave"):
+    cols, rows = 46, 30
+    best = _cave_cavity(seed, cols, rows)
+    # Sparse seeds can smooth to 0 floor cells; retry deterministically and
+    # fall back to a central cavern so gen_cave() never crashes (ticket 87).
+    attempt = 0
+    while not best and attempt < 16:
+        attempt += 1
+        best = _cave_cavity(f"{seed}-retry-{attempt}", cols, rows)
+    if not best:
+        cx, cy = cols // 2, rows // 2
+        best = [(x, y) for y in range(cy - 3, cy + 3) for x in range(cx - 3, cx + 3)]
     cells = [[False] * cols for _ in range(rows)]
     for x, y in best:
         cells[y][x] = True
-    feats = _floor_features(cells, cols, rows, floor_color="#6f6a5e", wall_color="#26221f")
-    # entrance: a floor cell on the region's northern edge
-    north = min(best, key=lambda p: p[1])
-    doors = [{"at": [(north[0] + 0.5) * METERS_PER_GRID, (north[1] + 0.2) * METERS_PER_GRID],
+    # entrance: a floor cell on the region's northern edge — leave a wall
+    # breach on its top edge so the entrance door is not blocked behind a
+    # continuous solid line_of_sight wall (ticket 87).
+    north = min(best, key=lambda p: (p[1], p[0]))
+    feats = _floor_features(
+        cells, cols, rows, floor_color="#6f6a5e", wall_color="#26221f",
+        omit_edges={("top", north[1], north[0])},
+    )
+    doors = [{"at": [(north[0] + 0.5) * METERS_PER_GRID, north[1] * METERS_PER_GRID],
               # the entrance is a DOOR: closed:false reads as a window and
               # Atlas places nothing for it (ticket 59) — the cave used to
               # ship an entrance that did not exist
@@ -424,7 +466,8 @@ def gen_cave(seed="1", name="cave"):
 
 def gen_camp(seed="1", name="camp"):
     rng = random.Random(seed)
-    w_m, h_m = 70.0, 46.0
+    cols, rows = 46, 30
+    w_m, h_m = round(cols * METERS_PER_GRID, 3), round(rows * METERS_PER_GRID, 3)
     feats = [_ground_rect(w_m, h_m, "marsh grass", "#5e6b4a")]
     # marsh pools: irregular blobs (dressing)
     for i, (cx, cy) in enumerate([(12, 34), (58, 12)]):
@@ -480,60 +523,74 @@ COL = {"water": "#5b8ea6", "ground": "#a29a8c", "building": "#8b8071",
        "prop": "#7a5c3a", "grid": "#00000014", "wall": "#33302b"}
 
 
+def _scene_scale(scene):
+    """Return (ppg, mpg, su) derived from the scene's own pixels_per_grid and
+    meters_per_grid so non-70px scenes render and wrap consistently (ticket 87)."""
+    ppg = scene.get("pixels_per_grid", PIXELS_PER_GRID)
+    mpg = scene.get("meters_per_grid", METERS_PER_GRID)
+    px_per_m = ppg / mpg
+    return ppg, mpg, lambda m: round(m * px_per_m, 2)
+
+
 def render():
     scene = json.loads(SCENE_FILE.read_text(encoding="utf-8"))
-    W = u(scene["grids"]["x"] * scene["meters_per_grid"])
-    H = u(scene["grids"]["y"] * scene["meters_per_grid"])
+    ppg, mpg, su = _scene_scale(scene)
+    W = round(scene["grids"]["x"] * ppg, 2)
+    H = round(scene["grids"]["y"] * ppg, 2)
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">']
-    parts.append(f'<rect width="{W}" height="{H}" fill="{scene.get("backdrop", COL["ground"])}"/>')
+    parts.append(f'<rect width="{W}" height="{H}" fill="{xt(scene.get("backdrop", COL["ground"]))}"/>')
 
     def poly_pts(pts):
-        return " ".join(f"{u(x)},{u(y)}" for x, y in pts)
+        return " ".join(f"{su(x)},{su(y)}" for x, y in pts)
 
     # ground/water first
     for f in scene["features"]:
         if f["kind"] == "water":
-            parts.append(f'<polygon points="{poly_pts(f["polygon"])}" fill="{COL["water"]}"/>')
+            parts.append(f'<polygon points="{poly_pts(f["polygon"])}" fill="{xt(COL["water"])}"/>')
         elif f["kind"] == "ground":
-            parts.append(f'<polygon points="{poly_pts(f["polygon"])}" fill="{f.get("color", COL["ground"])}"/>')
+            parts.append(f'<polygon points="{poly_pts(f["polygon"])}" fill="{xt(f.get("color", COL["ground"]))}"/>')
     # faint grid
     for gx in range(scene["grids"]["x"] + 1):
-        parts.append(f'<line x1="{u(gx * scene["meters_per_grid"])}" y1="0" x2="{u(gx * scene["meters_per_grid"])}" y2="{H}" stroke="{COL["grid"]}" stroke-width="1"/>')
+        parts.append(f'<line x1="{su(gx * mpg)}" y1="0" x2="{su(gx * mpg)}" y2="{H}" stroke="{xt(COL["grid"])}" stroke-width="1"/>')
     for gy in range(scene["grids"]["y"] + 1):
-        parts.append(f'<line x1="0" y1="{u(gy * scene["meters_per_grid"])}" x2="{W}" y2="{u(gy * scene["meters_per_grid"])}" stroke="{COL["grid"]}" stroke-width="1"/>')
+        parts.append(f'<line x1="0" y1="{su(gy * mpg)}" x2="{W}" y2="{su(gy * mpg)}" stroke="{xt(COL["grid"])}" stroke-width="1"/>')
     # buildings/walls: floor, wall outline
     for f in scene["features"]:
         if f["kind"] == "building":
-            parts.append(f'<polygon points="{poly_pts(f["polygon"])}" fill="{f.get("color", COL["building"])}" stroke="{COL["wall"]}" stroke-width="6"/>')
+            parts.append(f'<polygon points="{poly_pts(f["polygon"])}" fill="{xt(f.get("color", COL["building"]))}" stroke="{xt(COL["wall"])}" stroke-width="6"/>')
         elif f["kind"] == "wall":
-            parts.append(f'<polygon points="{poly_pts(f["polygon"])}" fill="{f.get("color", COL["wall"])}"/>')
+            parts.append(f'<polygon points="{poly_pts(f["polygon"])}" fill="{xt(f.get("color", COL["wall"]))}"/>')
         elif f["kind"] == "prop":
             if f["shape"] == "rect":
-                parts.append(f'<rect x="{u(f["at"][0] - f["w"] / 2)}" y="{u(f["at"][1] - f["h"] / 2)}" '
-                             f'width="{u(f["w"])}" height="{u(f["h"])}" fill="{f.get("color", COL["prop"])}" '
-                             f'stroke="{COL["wall"]}" stroke-width="2"/>')
+                parts.append(f'<rect x="{su(f["at"][0] - f["w"] / 2)}" y="{su(f["at"][1] - f["h"] / 2)}" '
+                             f'width="{su(f["w"])}" height="{su(f["h"])}" fill="{xt(f.get("color", COL["prop"]))}" '
+                             f'stroke="{xt(COL["wall"])}" stroke-width="2"/>')
             elif f["shape"] == "circle":
-                parts.append(f'<circle cx="{u(f["at"][0])}" cy="{u(f["at"][1])}" r="{u(f["r"])}" '
-                             f'fill="{f.get("color", COL["prop"])}"/>')
-    # light glows on top
+                parts.append(f'<circle cx="{su(f["at"][0])}" cy="{su(f["at"][1])}" r="{su(f["r"])}" '
+                             f'fill="{xt(f.get("color", COL["prop"]))}"/>')
+    # light glows on top — unique incremental ids so coincident lights never collide
+    light_idx = 0
     for f in scene["features"]:
         if f["kind"] == "light":
-            parts.append(f'<defs><radialGradient id="g{u(f["at"][0])}-{u(f["at"][1])}">'
-                         f'<stop offset="0%" stop-color="{f["color"]}" stop-opacity="0.85"/>'
-                         f'<stop offset="100%" stop-color="{f["color"]}" stop-opacity="0"/>'
+            gid = f"light-g{light_idx}"
+            light_idx += 1
+            col = xt(f["color"])
+            parts.append(f'<defs><radialGradient id="{gid}">'
+                         f'<stop offset="0%" stop-color="{col}" stop-opacity="0.85"/>'
+                         f'<stop offset="100%" stop-color="{col}" stop-opacity="0"/>'
                          f'</radialGradient></defs>')
-            parts.append(f'<circle cx="{u(f["at"][0])}" cy="{u(f["at"][1])}" r="{u(f["r"])}" '
-                         f'fill="url(#g{u(f["at"][0])}-{u(f["at"][1])})"/>')
+            parts.append(f'<circle cx="{su(f["at"][0])}" cy="{su(f["at"][1])}" r="{su(f["r"])}" '
+                         f'fill="url(#{gid})"/>')
     # doors: gaps drawn as light segments over the wall
     for d in scene["doors"]:
         (dx, dy) = d["at"]
         half = d["width_m"] / 2
         ex, ey = math.cos(math.radians(d["angle"])) * half, math.sin(math.radians(d["angle"])) * half
-        parts.append(f'<line x1="{u(dx - ex)}" y1="{u(dy - ey)}" x2="{u(dx + ex)}" y2="{u(dy + ey)}" '
+        parts.append(f'<line x1="{su(dx - ex)}" y1="{su(dy - ey)}" x2="{su(dx + ex)}" y2="{su(dy + ey)}" '
                      f'stroke="#c9b98a" stroke-width="8"/>')
     for lab in scene.get("labels", []):
-        parts.append(f'<text x="{u(lab["at"][0])}" y="{u(lab["at"][1])}" font-family="Georgia, serif" '
-                     f'font-size="{lab["size"]}" fill="#3b352c" text-anchor="middle" '
+        parts.append(f'<text x="{su(lab["at"][0])}" y="{su(lab["at"][1])}" font-family="Georgia, serif" '
+                     f'font-size="{xt(lab["size"])}" fill="#3b352c" text-anchor="middle" '
                      f'letter-spacing="4">{xt(lab["text"])}</text>')
     parts.append("</svg>")
     out = SCENE_DIR / "scene.svg"
@@ -543,18 +600,28 @@ def render():
 
 # ---------------------------------------------------------------- wrap UVTT
 
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
 def _png_size(data: bytes):
-    """(width, height) from PNG bytes — the IHDR is always bytes 16-24."""
+    """(width, height) from PNG bytes — verify PNG signature + IHDR before unpacking."""
     import struct
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 24:
+        raise ValueError("invalid PNG: truncated data (need at least 24 bytes)")
+    if data[:8] != _PNG_MAGIC or data[12:16] != b"IHDR":
+        raise ValueError("invalid PNG: missing PNG signature or IHDR chunk")
     w, h = struct.unpack(">II", data[16:24])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"invalid PNG dimensions: {w}x{h}")
     return w, h
 
 
 def wrap(png_name="scene.png"):
     scene = json.loads(SCENE_FILE.read_text(encoding="utf-8"))
     png = (SCENE_DIR / png_name).read_bytes()
-    W = u(scene["grids"]["x"] * scene["meters_per_grid"])
-    H = u(scene["grids"]["y"] * scene["meters_per_grid"])
+    ppg, mpg, su = _scene_scale(scene)
+    W = int(round(scene["grids"]["x"] * ppg))
+    H = int(round(scene["grids"]["y"] * ppg))
     pw, ph = _png_size(png)
     if (pw, ph) != (W, H):
         sys.exit(f"error: {png_name} is {pw}x{ph} but the scene resolves to "
@@ -571,11 +638,11 @@ def wrap(png_name="scene.png"):
         what the seam's target reads; pixels_per_grid is dropped rather
         than shipped next to a cells-valued map_size it would
         contradict."""
-        v = px / PIXELS_PER_GRID
+        v = px / ppg
         return int(v) if float(v).is_integer() else round(v, 4)
 
     def pt(p):
-        return {"x": cell_units(u(p[0])), "y": cell_units(u(p[1]))}
+        return {"x": cell_units(su(p[0])), "y": cell_units(su(p[1]))}
 
     line_of_sight = []
     for f in scene["features"]:
@@ -596,8 +663,8 @@ def wrap(png_name="scene.png"):
     # spec-conforming VTTs.
     portals = []
     for d in scene["doors"]:
-        cx, cy = cell_units(u(d["at"][0])), cell_units(u(d["at"][1]))
-        half = cell_units(u(d["width_m"])) / 2
+        cx, cy = cell_units(su(d["at"][0])), cell_units(su(d["at"][1]))
+        half = cell_units(su(d["width_m"])) / 2
         ang = math.radians(d["angle"])
         dx, dy = math.cos(ang) * half, math.sin(ang) * half
         portals.append({
@@ -620,16 +687,16 @@ def wrap(png_name="scene.png"):
         "lights": [
             {"angle": 360, "brightness": 0.4, "color": f["color"], "contrast": 0,
              "enabled": True, "intensity": 1,
-             "position": {"x": cell_units(u(f["at"][0])), "y": cell_units(u(f["at"][1]))},
-             "range": cell_units(u(f["r"])), "shadows": 0}
+             "position": {"x": cell_units(su(f["at"][0])), "y": cell_units(su(f["at"][1]))},
+             "range": cell_units(su(f["r"])), "shadows": 0}
             for f in scene["features"] if f["kind"] == "light"
         ],
     }
-    slug = re.sub(r"[^a-z0-9]+", "-", scene.get("name", "scene").lower()).strip("-")
+    slug = re.sub(r"[^a-z0-9]+", "-", scene.get("name", "scene").lower()).strip("-") or "scene"
     out = SCENE_DIR / f"{slug}.uvtt"
     out.write_bytes(json.dumps(uvtt).encode())
     print(f"wrote {out} ({out.stat().st_size // 1024} KB): {len(line_of_sight)} wall loops, "
-          f"{len(portals)} portals, {W}x{H}px @ {PIXELS_PER_GRID}px/grid "
+          f"{len(portals)} portals, {W}x{H}px @ {ppg}px/grid "
           f"= {cell_units(W)}x{cell_units(H)} cells")
 
 
@@ -653,17 +720,18 @@ if __name__ == "__main__":
         render() if cmd == "render" else wrap(arg("--png", "scene.png"))
     elif cmd in ("gen-dungeon", "gen-cave", "gen-camp"):
         name = arg("--name", cmd.removeprefix("gen-"))
-        # --name becomes a directory under worlds/: separators or dot-dot escape
-        # the engine tree (the studio validates its own input; this guards the
-        # documented CLI entry point)
-        if ("/" in name or "\\" in name or name in (".", "..")
-                or pathlib.Path(name).name != name):
-            sys.exit(f"error: --name must be a bare directory name, got {name!r}")
+        # --name becomes a directory under worlds/: empty, separators, or
+        # dot-dot escape the engine tree (ticket 87).
+        if (not name or not name.strip() or "/" in name or "\\" in name
+                or name in (".", "..") or pathlib.Path(name).name != name):
+            sys.exit(f"error: --name must be a bare non-empty directory name, got {name!r}")
         if cmd == "gen-dungeon":
             try:
                 rooms = int(arg("--rooms", "7"))
             except ValueError:
                 sys.exit("error: --rooms must be an integer")
+            if rooms < 1:
+                sys.exit("error: --rooms must be >= 1")
             gen_dungeon(arg("--seed", "1"), name, rooms)
         elif cmd == "gen-cave":
             gen_cave(arg("--seed", "1"), name)

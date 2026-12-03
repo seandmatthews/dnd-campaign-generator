@@ -40,7 +40,7 @@ if (sharpVersion !== PINNED_SHARP) {
   console.error(
     `sharp ${sharpVersion} is installed but ${PINNED_SHARP} is pinned — ` +
     `rasterized bytes would not reproduce. Fix with: ` +
-    `cd tools/settlemaker && pnpm add sharp@${PINNED_SHARP} ` +
+    `python setup-tools.py (or cd tools/settlemaker && npm install --no-save sharp@${PINNED_SHARP}) ` +
     `(or bump the pin in scripts/render-scene-png.mjs and re-render the scenes).`,
   );
   process.exit(1);
@@ -52,13 +52,16 @@ const h = Math.round(scene.grids.y * scene.pixels_per_grid);
 const svg = await readFile(join(sceneDir, "scene.svg"));
 
 // the SVG must already BE the target size: resize-with-fill would silently
-// distort a stale scene.svg (dimensions may be floats — compare numerically)
-const intrinsic = /width="([\d.]+)" height="([\d.]+)"/.exec(svg.toString("utf-8"));
-if (!intrinsic) {
-  console.error(`scene.svg has no width/height attributes — re-render it`);
+// distort a stale scene.svg (dimensions may be floats — compare numerically).
+// Anchor to the opening <svg ...> tag so child <rect> dimensions never match.
+const svgOpen = /<svg\b[^>]*>/.exec(svg.toString("utf-8"));
+const wm = svgOpen && /\bwidth="([\d.]+)"/.exec(svgOpen[0]);
+const hm = svgOpen && /\bheight="([\d.]+)"/.exec(svgOpen[0]);
+if (!wm || !hm) {
+  console.error(`scene.svg <svg> tag has no width/height attributes — re-render it`);
   process.exit(1);
 }
-const [sw, sh] = [Number(intrinsic[1]), Number(intrinsic[2])];
+const [sw, sh] = [Number(wm[1]), Number(hm[1])];
 if (Math.abs(sw - w) > 1 || Math.abs(sh - h) > 1) {
   console.error(
     `scene.svg is ${sw}x${sh} but the scene resolves to ${w}x${h} — ` +

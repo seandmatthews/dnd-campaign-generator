@@ -428,6 +428,103 @@ def test_climate_fields_degrade_to_absent(tmp):
        str(doc["meta"]))
 
 
+def test_ticket_87_hardening(tmp):
+    """Ticket 87: sparse huge cell indices never OOM, UTF-8 BOM JSON loads,
+    explicit JSON null fields never crash, seedless JSON emits '' (never 'None'),
+    pretty-printed .map / renamed religion 0 parse, and distinct-content
+    same-name+seed worlds widen by content hash without overwriting."""
+    # 1. Sparse huge cell index without OOM + malformed vertex points skipped
+    huge_pack = {
+        "cells": [{"i": 1_000_000_000, "v": [0, 1, 2]}],
+        "vertices": [
+            {"i": 0, "p": [10.0, 20.0]},
+            {"i": 1, "p": [14.0, 24.0]},
+            {"i": 2, "p": ["bad"]},  # malformed vertex must not crash
+        ],
+    }
+    centers = import_fmg._cell_centers(huge_pack)
+    ok("sparse huge cell index returns sparse dict without OOM",
+       isinstance(centers, dict) and 1_000_000_000 in centers
+       and centers[1_000_000_000] == (12.0, 22.0), repr(centers))
+
+    # 2. UTF-8 BOM + explicit JSON nulls + absent seed (no literal "None")
+    bom_data = {
+        "info": {"mapName": "Nullshire", "seed": None, "version": "1.9"},
+        "settings": {"cultures": None, "climate": None, "lore": None, "graph": None},
+        "pack": {
+            "features": [0, {"i": 1, "type": "island", "cells": None}],
+            "cultures": [0, {"i": 1, "name": None, "type": None, "expansionism": None}],
+            "states": [0, {"i": 1, "name": None, "cells": None, "neighbors": None,
+                           "capital": 1, "culture": 1}],
+            "burgs": [0, {"i": 1, "name": "Ashford", "state": 1,
+                          "population": None, "x": None, "y": None}],
+            "provinces": None,
+            "religions": None,
+            "rivers": [0, {"i": 1, "name": "Grey", "discharge": None,
+                           "length": None, "cells": None}],
+        },
+    }
+    bom_file = pathlib.Path(tmp) / "bom-nulls.json"
+    bom_file.write_bytes(b"\xef\xbb\xbf  \n" + json.dumps(bom_data).encode("utf-8"))
+    out1, doc1, _ = import_to(tmp, bom_file)
+    ok("BOM + explicit JSON null fields summarize without crashing",
+       doc1["summary"]["nations"] == 1 and doc1["summary"]["settlements"] == 1)
+    ok("seedless JSON emits empty string instead of literal 'None'",
+       doc1["meta"]["seed"] == "", repr(doc1["meta"]["seed"]))
+
+    # 3. Distinct-content worlds sharing mapName AND seed must NOT overwrite each other
+    world_a = {
+        "info": {"mapName": "SameName", "seed": "777777"},
+        "settings": {"seed": "777777"},
+        "pack": {
+            "states": [0, {"i": 1, "name": "Alpha", "cells": 50}],
+            "burgs": [0, {"i": 1, "name": "AlphaCity", "state": 1, "population": 5.0}],
+            "cultures": [], "provinces": [], "religions": [], "rivers": [], "features": [],
+        },
+    }
+    world_b = {
+        "info": {"mapName": "SameName", "seed": "777777"},
+        "settings": {"seed": "777777"},
+        "pack": {
+            "states": [0, {"i": 1, "name": "Beta", "cells": 90}],
+            "burgs": [0, {"i": 1, "name": "BetaCity", "state": 1, "population": 9.0}],
+            "cultures": [], "provinces": [], "religions": [], "rivers": [], "features": [],
+        },
+    }
+    fa = pathlib.Path(tmp) / "a.json"
+    fb = pathlib.Path(tmp) / "b.json"
+    fa.write_text(json.dumps(world_a), encoding="utf-8")
+    fb.write_text(json.dumps(world_b), encoding="utf-8")
+    out_a, _, _ = import_to(tmp, fa)
+    out_b, _, _ = import_to(tmp, fb)
+    ok("distinct worlds sharing name+seed widen to separate files (no overwrite)",
+       out_a != out_b and out_a.exists() and out_b.exists()
+       and "Alpha" in out_a.read_text(encoding="utf-8")
+       and "Beta" in out_b.read_text(encoding="utf-8"),
+       f"out_a={out_a.name}, out_b={out_b.name}")
+
+    # 4. Truncated < 2 line .map raises ValueError cleanly; pretty-spaced .map sections match
+    trunc = pathlib.Path(tmp) / "trunc.map"
+    trunc.write_text("1.9|only-one-line", encoding="utf-8")
+    try:
+        import_fmg.load_fmg(trunc)
+        ok("truncated 1-line .map raises ValueError", False, "did not raise")
+    except ValueError:
+        ok("truncated 1-line .map raises ValueError", True)
+
+    spaced_map = pathlib.Path(tmp) / "spaced.map"
+    spaced_map.write_text("\n".join([
+        "1.9|x|y|1234",
+        json.dumps({"seed": "1234", "lore": {"name": "Spaced"}}),
+        json.dumps([0, {"i": 1, "type": "ocean", "cells": 100}]),
+        json.dumps([0, {"i": 1, "name": "Old Faith", "deity": "Sun", "origins": [0], "form": "Cult"}]),
+        json.dumps([0, {"i": 1, "name": "Riv", "discharge": 50}]),
+    ]), encoding="utf-8")
+    _, _, _, found = import_fmg.load_fmg(spaced_map)
+    ok("pretty-spaced .map and renamed religion 0 still match sections",
+       {"features", "religions", "rivers"} <= found, str(found))
+
+
 if __name__ == "__main__":
     for fn in [test_full_import, test_missing_sections_are_reported_not_silent,
                test_seedless_dump_gets_a_noseed_suffix,
@@ -439,7 +536,8 @@ if __name__ == "__main__":
                test_tracked_full_export_grounds_settlements,
                test_climate_fields_headless_shape,
                test_climate_fields_browser_shape,
-               test_climate_fields_degrade_to_absent]:
+               test_climate_fields_degrade_to_absent,
+               test_ticket_87_hardening]:
         with tempfile.TemporaryDirectory() as d:
             fn(d)
     print()
