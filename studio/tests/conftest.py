@@ -26,6 +26,9 @@ sys.path.insert(0, str(STUDIO_DIR))
 # holds the file open fails on Windows (WinError 32) and damages the user's log.
 _TEST_LOG_DIR = Path(tempfile.mkdtemp(prefix="studio-test-logs-"))
 os.environ["STUDIO_LOG_FILE"] = str(_TEST_LOG_DIR / "studio.log")
+# TestClient sends Host: testserver without Origin — explicitly opt in for
+# the test process (production refuses testserver, ticket 71).
+os.environ["STUDIO_ALLOW_TESTSERVER"] = "1"
 
 import server  # noqa: E402
 import spine  # noqa: E402
@@ -72,6 +75,8 @@ def client():
     from routers import system
     system._doctor_cache["at"] = None
     system._doctor_cache["report"] = None
+    system._doctor_quick_cache["at"] = None
+    system._doctor_quick_cache["report"] = None
     return TestClient(server.app)
 
 

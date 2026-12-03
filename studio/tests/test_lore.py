@@ -149,3 +149,15 @@ def test_lore_obsidian_refuses_corrupt_config(client, spine_root, tmp_path,
     assert r.status_code == 409
     assert "refusing" in r.json()["error"]
     assert bad.read_text(encoding="utf-8") == "{broken"
+
+
+def test_style_rejects_active_extensions(client, tmp_spine_root):
+    """Ticket 71: style files only accept text/lore extensions (.md/.txt/.yaml/.yml),
+    blocking .html/.svg/.js from being staged into /campaign-file/."""
+    for bad in ("evil.html", "map.svg", "script.js", "noext"):
+        r = client.post(f"/api/campaign/testvale/lore/style/{bad}",
+                        json={"text": "<script>alert(1)</script>"})
+        assert r.status_code == 422, (bad, r.text)
+    ok = client.post("/api/campaign/testvale/lore/style/notes-extra.md",
+                     json={"text": "# Notes\n"})
+    assert ok.status_code == 201, ok.text

@@ -171,3 +171,28 @@ def test_jobs_lifecycle_with_fake_engine(client):
     assert job["error"] is None
     assert job["log_tail"][-1] == "step 1 ok"
     assert job["started"]
+
+
+def test_doctor_cache_atomic_and_version_bom(client, isolated_week_flag,
+                                             monkeypatch, tmp_path):
+    """Ticket 71: quick doctor calls are cached & locked, full cache never
+    returns None on concurrent reads, and BOM-prefixed VERSION never 500s."""
+    import doctor
+    import routers.system as system
+
+    calls = []
+    monkeypatch.setattr(doctor, "report",
+                        lambda live_llm=True: calls.append(live_llm) or {
+                            "ok": True, "checks": []})
+    r1 = client.get("/api/doctor?quick=true")
+    r2 = client.get("/api/doctor?quick=true")
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert calls == [False], "quick doctor should collapse within TTL"
+
+    # VERSION with UTF-8 BOM parses cleanly without 500
+    stamp = tmp_path / "VERSION"
+    stamp.write_bytes(b"\xef\xbb\xbf0.1.1+bom-build\n")
+    monkeypatch.setattr(system, "_VERSION_PATH", stamp)
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["version"] == "0.1.1+bom-build"

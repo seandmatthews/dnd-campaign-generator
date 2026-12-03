@@ -615,3 +615,74 @@ def test_hostile_site_and_style_names_are_422_not_500(client, tmp_spine_root):
     r = client.post("/api/campaign/testvale/lore/style/con.txt",
                     json={"text": "a\nb\nc\n"})
     assert r.status_code == 422, r.text
+
+
+# ------------------------------------------- ticket 71: sandbox & host pins
+
+
+def test_campaign_file_sandbox_headers(client, tmp_spine_root):
+    """/campaign-file serves sandboxed headers (CSP sandbox, nosniff,
+    no-cache) and forces attachment download for active web extensions,
+    resolving spine.campaigns_root() dynamically."""
+    svg = tmp_spine_root / "testvale" / "world" / "map.svg"
+    svg.parent.mkdir(parents=True, exist_ok=True)
+    svg.write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>",
+                   encoding="utf-8")
+    r = client.get("/campaign-file/testvale/world/map.svg")
+    assert r.status_code == 200
+    assert "sandbox" in r.headers.get("content-security-policy", "")
+    assert r.headers.get("x-content-type-options") == "nosniff"
+    assert r.headers.get("cache-control") == "no-cache"
+
+    html = tmp_spine_root / "testvale" / "page.html"
+    html.write_text("<script>alert(1)</script>", encoding="utf-8")
+    r_html = client.get("/campaign-file/testvale/page.html")
+    assert r_html.status_code == 200
+    assert "sandbox" in r_html.headers.get("content-security-policy", "")
+    assert "attachment" in r_html.headers.get("content-disposition", "")
+
+
+def test_campaign_file_blocks_internal_paths(client, tmp_spine_root):
+    """/campaign-file denies .git (including Windows trailing-dot `.git.`),
+    .studio-transactions, .studio-jobs, .locks, .obsidian, and llm.env*."""
+    (tmp_spine_root / ".git").mkdir(parents=True, exist_ok=True)
+    (tmp_spine_root / ".git" / "HEAD").write_text("ref: refs/heads/main\n",
+                                                  encoding="utf-8")
+    (tmp_spine_root / "testvale" / ".studio-transactions" / "tx1").mkdir(
+        parents=True, exist_ok=True)
+    (tmp_spine_root / "testvale" / ".studio-transactions" / "tx1" /
+     "manifest.json").write_text("{}", encoding="utf-8")
+    (tmp_spine_root / "testvale" / "lore" / ".obsidian").mkdir(
+        parents=True, exist_ok=True)
+    (tmp_spine_root / "testvale" / "lore" / ".obsidian" / "app.json") \
+        .write_text("{}", encoding="utf-8")
+    (tmp_spine_root / "testvale" / "llm.env").write_text("LLM_API_KEY=x\n",
+                                                         encoding="utf-8")
+    for path in ("/campaign-file/.git/HEAD",
+                 "/campaign-file/.git./HEAD",
+                 "/campaign-file/testvale/.studio-transactions/tx1/manifest.json",
+                 "/campaign-file/testvale/lore/.obsidian/app.json",
+                 "/campaign-file/testvale/llm.env"):
+        r = client.get(path)
+        assert r.status_code == 404, (path, r.status_code)
+
+
+def test_host_testserver_and_extra_hosts_origin(client, monkeypatch):
+    """testserver is refused when STUDIO_ALLOW_TESTSERVER is unset;
+    STUDIO_EXTRA_HOSTS and port-80 origins pass _same_origin()."""
+    monkeypatch.delenv("STUDIO_ALLOW_TESTSERVER", raising=False)
+    assert not server._host_allowed("testserver")
+    r = client.get("/api/health", headers={"host": "testserver"})
+    assert r.status_code == 403
+    assert r.json() == {"error": "unknown host header"}
+
+    assert server._same_origin("http://127.0.0.1", port=80)
+    assert server._same_origin("http://localhost", port=80)
+    assert not server._same_origin("http://localhost", port=8765)
+
+    monkeypatch.setenv("STUDIO_EXTRA_HOSTS", "dm.local, gm.lan:9000")
+    assert server._same_origin("http://dm.local", port=8765)
+    assert server._same_origin("https://dm.local", port=8765)
+    assert server._same_origin("http://dm.local:8765", port=8765)
+    assert server._same_origin("http://gm.lan:9000", port=8765)
+    assert not server._same_origin("http://evil.local", port=8765)

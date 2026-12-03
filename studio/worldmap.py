@@ -51,8 +51,32 @@ def _xt(text):
             .replace('"', "&quot;"))
 
 
+_DANGEROUS_SVG_TAGS = re.compile(
+    r"<\s*(script|foreignObject)\b[^>]*>.*?<\s*/\s*\1\s*>|"
+    r"<\s*(script|foreignObject)\b[^>]*/\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_DANGEROUS_SVG_ATTRS = re.compile(
+    r"""\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""",
+    re.IGNORECASE,
+)
+_DANGEROUS_SVG_URLS = re.compile(
+    r"""(\s+(?:xlink:)?href\s*=\s*)(?:"\s*(?:javascript|vbscript|data\s*:\s*text/html)[^"]*"|'\s*(?:javascript|vbscript|data\s*:\s*text/html)[^']*')""",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_svg(markup: str) -> str:
+    """Strip active script/foreignObject/event-handler payloads from
+    embedded .map SVG art before writing it into campaign canon."""
+    cleaned = _DANGEROUS_SVG_TAGS.sub("", markup)
+    cleaned = _DANGEROUS_SVG_ATTRS.sub("", cleaned)
+    cleaned = _DANGEROUS_SVG_URLS.sub(r'\1""', cleaned)
+    return cleaned
+
+
 def extract_embedded_svg(text: str):
-    """The verbatim FMG art embedded in a .map save (raw markup between
+    """The sanitized FMG art embedded in a .map save (markup between
     <svg and </svg>), or None. Same content-signature spirit as
     import_fmg.py: find the tags, not a line number."""
     start = text.find("<svg")
@@ -61,7 +85,7 @@ def extract_embedded_svg(text: str):
     end = text.find("</svg>", start)
     if end < 0:
         return None
-    return text[start:end + len("</svg>")]
+    return _sanitize_svg(text[start:end + len("</svg>")])
 
 
 def _cell_path(points) -> str:

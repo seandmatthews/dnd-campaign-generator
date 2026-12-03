@@ -1,6 +1,6 @@
 # 71 — Sandbox `/campaign-file/` and harden host/origin/GET middleware
 
-**Status:** proposed
+**Status:** completed (2026-12-02; 113 passed across `test_hardening`, `test_files`, `test_lore`, `test_world_map`, `test_system`, `test_doctor`, `test_onboarding`, `test_campaigns`)
 **Priority:** P1 — stored XSS on `/campaign-file/` bypasses ticket 61's same-origin guard; Windows `.git.` serves git metadata; cross-site GETs trigger uncached subprocess storms
 **Area:** `studio/server.py`, `studio/routers/lore.py`, `studio/spine.py`, `studio/worldmap.py`, `studio/routers/system.py`
 **Found by:** adversarial review 2026-12-02
@@ -40,9 +40,16 @@
 
 ## Acceptance criteria
 
-- [ ] `/campaign-file/` sets `Content-Security-Policy: sandbox...`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-cache`, and forces attachment (or 404) for `.html`/`.js` — pinned by `studio/tests/test_hardening.py::test_campaign_file_sandbox_headers`
-- [ ] `/campaign-file/.git./HEAD`, `/campaign-file/<c>/.studio-transactions/...`, `/campaign-file/<c>/.obsidian/...`, and `/campaign-file/<c>/llm.env` return 404 (including on Windows trailing-dot forms) — pinned by `studio/tests/test_hardening.py::test_campaign_file_blocks_internal_paths`
-- [ ] `POST /api/campaign/{name}/lore/style/evil.html` and `evil.svg` return 422 while `.md`/`.txt`/`.yaml` succeed — pinned by `studio/tests/test_lore.py::test_style_rejects_active_extensions`
-- [ ] `worldmap.extract_embedded_svg()` strips `<script>` / `onload` payloads — pinned by `studio/tests/test_world_map.py::test_embedded_svg_sanitizes_scripts`
-- [ ] `Host: testserver` is refused (403) when test opt-in is unset; `STUDIO_EXTRA_HOSTS` and port-80 origins pass `_same_origin()` — pinned by `studio/tests/test_hardening.py::test_host_testserver_and_extra_hosts_origin`
-- [ ] `get_doctor` updates cache atomically (never returns `None` under concurrent cold calls) and caches/locks `quick=true`; BOM-prefixed `VERSION` never 500s `/api/health` — pinned by `studio/tests/test_system.py::test_doctor_cache_atomic_and_version_bom`
+- [x] `/campaign-file/` sets `Content-Security-Policy: sandbox...`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-cache`, and forces attachment (or 404) for `.html`/`.js` — pinned by `studio/tests/test_hardening.py::test_campaign_file_sandbox_headers`
+- [x] `/campaign-file/.git./HEAD`, `/campaign-file/<c>/.studio-transactions/...`, `/campaign-file/<c>/.obsidian/...`, and `/campaign-file/<c>/llm.env` return 404 (including on Windows trailing-dot forms) — pinned by `studio/tests/test_hardening.py::test_campaign_file_blocks_internal_paths`
+- [x] `POST /api/campaign/{name}/lore/style/evil.html` and `evil.svg` return 422 while `.md`/`.txt`/`.yaml` succeed — pinned by `studio/tests/test_lore.py::test_style_rejects_active_extensions`
+- [x] `worldmap.extract_embedded_svg()` strips `<script>` / `onload` payloads — pinned by `studio/tests/test_world_map.py::test_embedded_svg_sanitizes_scripts`
+- [x] `Host: testserver` is refused (403) when test opt-in is unset; `STUDIO_EXTRA_HOSTS` and port-80 origins pass `_same_origin()` — pinned by `studio/tests/test_hardening.py::test_host_testserver_and_extra_hosts_origin`
+- [x] `get_doctor` updates cache atomically (never returns `None` under concurrent cold calls) and caches/locks `quick=true`; BOM-prefixed `VERSION` never 500s `/api/health` — pinned by `studio/tests/test_system.py::test_doctor_cache_atomic_and_version_bom`
+
+## Implementation notes (2026-12-02)
+
+- Hardened `_NoDotGit` in `studio/server.py` to resolve `spine.campaigns_root()` dynamically (`dynamic_root=True`), block `.git`/`.studio-transactions`/`.studio-jobs`/`.locks`/`.obsidian`/`llm.env*` after stripping Windows trailing dots/spaces (returning `("", None)`), emit `Content-Security-Policy: sandbox...`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-cache`, and force `Content-Disposition: attachment` on HTML/JS extensions.
+- Gated `Host: testserver` behind explicit `STUDIO_ALLOW_TESTSERVER=1` (set in `studio/tests/conftest.py`), and extended `_same_origin()` for `STUDIO_EXTRA_HOSTS` and port-80 origins.
+- Restricted `spine._style_path()` to `.md`/`.txt`/`.yaml`/`.yml` and sanitized `<script>`, `<foreignObject>`, `on*`, and `javascript:`/`vbscript:`/`data:text/html` URLs in `worldmap.extract_embedded_svg()`.
+- Updated `routers/system.py` to write cache `report` before `at` (with non-None guard), cache & lock `quick=true` (5s TTL), and decode `VERSION` as `utf-8-sig`.

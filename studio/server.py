@@ -189,15 +189,24 @@ _LOCAL_NAMES = ("127.0.0.1", "localhost", "[::1]")
 _MUTATING_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
 
+def _allow_testserver() -> bool:
+    return os.environ.get("STUDIO_ALLOW_TESTSERVER", "").strip() == "1"
+
+
+def _extra_hosts() -> list[str]:
+    return [h.strip().lower()
+            for h in os.environ.get("STUDIO_EXTRA_HOSTS", "").split(",")
+            if h.strip()]
+
+
 def _host_allowed(host: str, port: int = PORT) -> bool:
     h = (host or "").strip().lower()
     if not h:
         return False
-    if h == "testserver":  # starlette TestClient default
+    if h == "testserver" and _allow_testserver():  # test harness opt-in only
         return True
-    for extra in os.environ.get("STUDIO_EXTRA_HOSTS", "").split(","):
-        if extra.strip() and h == extra.strip().lower():
-            return True
+    if h in _extra_hosts():
+        return True
     if h.startswith("["):  # [::1] or [::1]:<port>
         if h == "[::1]":
             return True
@@ -210,7 +219,20 @@ def _host_allowed(host: str, port: int = PORT) -> bool:
 
 def _same_origin(origin: str, port: int = PORT) -> bool:
     o = (origin or "").strip().lower()
-    return any(o == f"http://{name}:{port}" for name in _LOCAL_NAMES)
+    if not o:
+        return False
+    for name in _LOCAL_NAMES:
+        if o == f"http://{name}:{port}":
+            return True
+        if port == 80 and o == f"http://{name}":
+            return True
+    for extra in _extra_hosts():
+        if o in (f"http://{extra}", f"https://{extra}"):
+            return True
+        if ":" not in extra and o in (f"http://{extra}:{port}",
+                                      f"https://{extra}:{port}"):
+            return True
+    return False
 
 
 def _origin_allowed(headers, port: int = PORT) -> bool:
@@ -229,7 +251,8 @@ async def host_allowlist(request: Request, call_next):
     if not _host_allowed(host):
         return JSONResponse({"error": "unknown host header"}, status_code=403)
     if (request.method in _MUTATING_METHODS
-            and host.strip().lower() != "testserver"):  # harness: no Origin
+            and not (host.strip().lower() == "testserver"
+                     and _allow_testserver())):
         if not _origin_allowed(request.headers):
             return JSONResponse(
                 {"error": "cross-site request refused"}, status_code=403)
@@ -292,23 +315,63 @@ async def unhandled_error(request: Request, exc: Exception):
 # Campaign files (map SVGs, chronicle markdown, geojson) — read-only intent,
 # served straight off the campaigns root. StaticFiles refuses path escapes
 # (404 outside the tree). Created on boot so a fresh clone can serve [].
+_BLOCKED_SEGMENTS = {
+    ".git",
+    ".studio-transactions",
+    ".studio-jobs",
+    ".locks",
+    ".obsidian",
+}
+_ATTACHMENT_EXTS = {".html", ".htm", ".xhtml", ".js", ".mjs", ".cjs"}
+_CAMPAIGN_FILE_CSP = (
+    "sandbox; default-src 'none'; img-src 'self' data:; "
+    "style-src 'unsafe-inline'"
+)
+
+
 class _NoDotGit(StaticFiles):
-    """The campaigns root is its own git repo; .git (config, packed history)
-    is nobody's business over HTTP — one deny at lookup, everything else
-    serves exactly as before."""
+    """Sandboxed static mount for /campaign-file (ticket 71):
+    - blocks .git (including Windows trailing-dot/space forms like `.git.`),
+      .studio-transactions, .studio-jobs, .locks, .obsidian, and llm.env*
+      at any depth;
+    - adds CSP sandbox + nosniff + Cache-Control: no-cache (and forces
+      attachment download on HTML/JS) so an imported or authored SVG/HTML
+      can never execute same-origin script against the Studio API;
+    - resolves spine.campaigns_root() dynamically when dynamic_root=True
+      instead of freezing the root at import time."""
+
+    def __init__(self, *args, dynamic_root: bool = False, **kwargs):
+        self._dynamic_root = dynamic_root
+        if dynamic_root and "directory" not in kwargs:
+            root = spine.campaigns_root()
+            root.mkdir(parents=True, exist_ok=True)
+            kwargs["directory"] = str(root)
+        super().__init__(*args, **kwargs)
 
     def lookup_path(self, path: str):
-        # any depth: a nested repo at campaigns/<c>/<sub>/.git must not
-        # serve either, so check every segment, not just the first two
         parts = path.replace("\\", "/").split("/")
-        if any(p.lower() == ".git" for p in parts):
-            return "", ""
+        for seg in parts:
+            norm = seg.rstrip(" .").lower()
+            if norm in _BLOCKED_SEGMENTS or norm.startswith("llm.env"):
+                return "", None
+        if self._dynamic_root:
+            root = spine.campaigns_root()
+            root.mkdir(parents=True, exist_ok=True)
+            self.all_directories = [str(root)]
         return super().lookup_path(path)
 
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        resp = super().file_response(full_path, stat_result, scope,
+                                     status_code=status_code)
+        resp.headers["Content-Security-Policy"] = _CAMPAIGN_FILE_CSP
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Cache-Control"] = "no-cache"
+        if Path(str(full_path)).suffix.lower() in _ATTACHMENT_EXTS:
+            resp.headers["Content-Disposition"] = "attachment"
+        return resp
 
-campaigns_root = spine.campaigns_root()
-campaigns_root.mkdir(parents=True, exist_ok=True)
-app.mount("/campaign-file", _NoDotGit(directory=str(campaigns_root)),
+
+app.mount("/campaign-file", _NoDotGit(dynamic_root=True),
           name="campaign-file")
 
 

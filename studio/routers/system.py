@@ -41,8 +41,8 @@ def install_version() -> str:
     """The VERSION stamp's text, else pyproject's version, else "unknown" —
     the one rule: never a hardcoded guess."""
     try:
-        text = _VERSION_PATH.read_text(encoding="ascii").strip()
-    except OSError:
+        text = _VERSION_PATH.read_text(encoding="utf-8-sig").strip()
+    except (OSError, UnicodeDecodeError):
         text = ""
     if text:
         return text
@@ -50,7 +50,7 @@ def install_version() -> str:
         m = re.search(r'^version\s*=\s*"([^"]+)"',
                       (STUDIO_DIR.parent / "pyproject.toml")
                       .read_text(encoding="utf-8"), re.M)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return "unknown"
     return m.group(1) if m else "unknown"
 
@@ -70,27 +70,47 @@ def health():
 # winner's report instead of draining the threadpool a second time
 # (ticket 69; the same hazard review.py's check.py budget fixed).
 _DOCTOR_CACHE_S = 60.0
+_DOCTOR_QUICK_CACHE_S = 5.0
 _doctor_cache: dict = {"at": None, "report": None}
+_doctor_quick_cache: dict = {"at": None, "report": None}
 _doctor_probe_lock = threading.Lock()
+_doctor_quick_lock = threading.Lock()
 
 
-def _doctor_cache_fresh() -> bool:
-    at = _doctor_cache["at"]
-    return at is not None and time.monotonic() - at < _DOCTOR_CACHE_S
+def _cached_report(cache: dict, ttl: float):
+    at = cache["at"]
+    rep = cache["report"]
+    if at is not None and rep is not None and time.monotonic() - at < ttl:
+        return rep
+    return None
 
 
 @router.get("/api/doctor")
 def get_doctor(quick: bool = False):
     if quick:
-        return doctor.report(live_llm=False)
-    if _doctor_cache_fresh():
-        return _doctor_cache["report"]
+        hit = _cached_report(_doctor_quick_cache, _DOCTOR_QUICK_CACHE_S)
+        if hit is not None:
+            return hit
+        with _doctor_quick_lock:
+            hit = _cached_report(_doctor_quick_cache, _DOCTOR_QUICK_CACHE_S)
+            if hit is not None:
+                return hit
+            rep = doctor.report(live_llm=False)
+            # write report BEFORE timestamp so an unlocked reader never sees
+            # a fresh timestamp paired with report=None (ticket 71)
+            _doctor_quick_cache["report"] = rep
+            _doctor_quick_cache["at"] = time.monotonic()
+            return rep
+    hit = _cached_report(_doctor_cache, _DOCTOR_CACHE_S)
+    if hit is not None:
+        return hit
     with _doctor_probe_lock:
-        if _doctor_cache_fresh():  # the probe finished while we waited
-            return _doctor_cache["report"]
+        hit = _cached_report(_doctor_cache, _DOCTOR_CACHE_S)
+        if hit is not None:  # the probe finished while we waited
+            return hit
         rep = doctor.report()
-        _doctor_cache["at"] = time.monotonic()
         _doctor_cache["report"] = rep
+        _doctor_cache["at"] = time.monotonic()
         return rep
 
 

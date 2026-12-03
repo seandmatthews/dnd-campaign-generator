@@ -1025,9 +1025,16 @@ def windows_hostile_stem(stem: str) -> str | None:
     return None
 
 
+_STYLE_EXTS = {".md", ".txt", ".yaml", ".yml"}
+
+
 def _style_path(name: str, filename: str, must_exist: bool = False) -> Path:
     if not _STYLE_RE.match(filename or ""):
         raise CampaignError(f"invalid style filename: {filename!r}")
+    if Path(filename).suffix.lower() not in _STYLE_EXTS:
+        raise CampaignError(
+            f"invalid style filename {filename!r} — style files must end in "
+            + ", ".join(sorted(_STYLE_EXTS)))
     hostile = windows_hostile_stem(Path(filename).stem)
     if hostile:
         raise CampaignError(f"invalid style filename: {hostile}")

@@ -150,3 +150,24 @@ def test_embedded_svg_write_is_atomic(tmp_path, monkeypatch):
     svg = out.read_text(encoding="utf-8")
     assert svg.startswith('<svg id="map"')
     assert svg.rstrip().endswith("</svg>")
+
+
+def test_embedded_svg_sanitizes_scripts():
+    """Ticket 71: embedded .map SVG strips <script>, <foreignObject>,
+    inline on* handlers, and javascript: links."""
+    import worldmap
+    raw = (
+        'header\n<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)">'
+        '<script>evil()</script>'
+        '<foreignObject><body onload=x>bad</body></foreignObject>'
+        '<a href="javascript:alert(2)"><rect width="10" height="10" '
+        'onclick=\'steal()\'/></a></svg>\ntrailer'
+    )
+    cleaned = worldmap.extract_embedded_svg(raw)
+    assert cleaned is not None
+    assert "<script" not in cleaned.lower()
+    assert "foreignobject" not in cleaned.lower()
+    assert "onload" not in cleaned.lower()
+    assert "onclick" not in cleaned.lower()
+    assert "javascript:" not in cleaned.lower()
+    assert "<rect" in cleaned
