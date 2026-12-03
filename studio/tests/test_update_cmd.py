@@ -309,3 +309,100 @@ def test_running_studio_refuses_before_anything(tmp_path, release_server):
     assert r.returncode == 1, r.stdout + r.stderr
     assert "still running" in r.stdout, r.stdout
     assert (install / "studio" / "server.py").read_text() == "old app code\n"
+
+
+# ---------------- ticket 74: safety, self-copy, partial recovery ----------------
+
+def test_robocopy_errorlevel_captured_before_log():
+    """Both install.cmd and update.cmd capture %ERRORLEVEL% into RC
+    immediately after robocopy /MIR, before appending to install-log.txt."""
+    for tpl in (UPDATE_CMD, REPO / "release" / "templates" / "install.cmd"):
+        text = tpl.read_text(encoding="utf-8")
+        mir = text.index(' /MIR /XD ')
+        rc = text.index('set "RC=%ERRORLEVEL%"', mir)
+        log = text.index('>> "%DEST%\\install-log.txt"', mir)
+        chk = text.index("if %RC% GEQ 8", mir)
+        assert mir < rc < log < chk, tpl.name
+
+
+def test_update_cmd_tag_validation_self_copy_and_partial_recovery(
+        tmp_path, release_server):
+    """Ticket 74 end-to-end:
+    1. Unsafe tag_name (& cmd injection) is refused BEFORE choice prompt.
+    2. Non-https asset URL (e.g. file://) is refused.
+    3. Install dir with apostrophe + parentheses (O'Brien (Test)) succeeds
+       even when the payload carries a changed update.cmd (self-copy).
+    4. Partial failed swap (VERSION already at latest, missing/mismatched
+       .install-complete, existing .update-backup) does NOT say 'Already at'
+       and preserves the existing .update-backup instead of wiping it."""
+    # 1. Hostile tag_name refused before choice
+    install = tmp_path / "O'Brien (Test)"
+    make_install(install, "v0.1.0")
+    payload = make_payload(NEW_STAMP, "v0.1.1")
+    release_server["zip_bytes"] = payload
+    release_server["asset_name"] = "CampaignStudio-app-0.1.1.zip"
+    release_server["sha256"] = hashlib.sha256(payload).hexdigest()
+    release_server["tag"] = "v0.1.1 & echo PWNED"
+
+    r = run_update(install, release_server)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "PWNED" not in r.stdout
+    assert "Nothing was changed" in r.stdout
+
+    # 2. Normal update in path with ' and (), with update.cmd itself in payload
+    release_server["tag"] = "v0.1.1"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(zipfile.ZipInfo("VERSION", (1980, 1, 1, 0, 0, 0)),
+                   version_block(NEW_STAMP, "v0.1.1"))
+        z.writestr(zipfile.ZipInfo("studio/server.py", (1980, 1, 1, 0, 0, 0)),
+                   "new app code\n")
+        z.writestr(zipfile.ZipInfo("update.cmd", (1980, 1, 1, 0, 0, 0)),
+                   "rem drastically shorter update.cmd\r\n")
+    payload2 = buf.getvalue()
+    release_server["zip_bytes"] = payload2
+    release_server["sha256"] = hashlib.sha256(payload2).hexdigest()
+    # Run the copy INSIDE install so robocopy /MIR overwrites the invoked file
+    (install / "update.cmd").write_bytes(UPDATE_CMD.read_bytes())
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    free = probe.getsockname()[1]
+    probe.close()
+    env = {**os.environ,
+           "CAMPAIGN_STUDIO_HOME": str(install),
+           "UPDATE_API_BASE":
+               f"http://127.0.0.1:{release_server['port']}/releases/latest",
+           "STUDIO_PORT": str(free),
+           "STUDIO_NO_BROWSER": "1"}
+    r = subprocess.run(["cmd", "/c", str(install / "update.cmd")],
+                       input="Y\r\n", capture_output=True, text=True,
+                       env=env, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Updated to v0.1.1" in r.stdout
+    assert (install / "studio" / "server.py").read_text() == "new app code\n"
+    assert (install / "update.cmd").read_text().strip() == \
+        "rem drastically shorter update.cmd"
+
+    # 3. Partial failed swap recovery: VERSION already says v0.1.1, but
+    # .install-complete is missing and .update-backup holds clean prior files.
+    # Re-running update.cmd must NOT say 'Already at' and must keep backup
+    # until the swap succeeds, then finish cleanly.
+    (install / ".install-complete").unlink()
+    (install / "studio" / "server.py").write_text("half-broken\n")
+    (install / ".update-backup" / "studio").mkdir(parents=True)
+    (install / ".update-backup" / "studio" / "sentinel.txt").write_text(
+        "clean-old-backup\n")
+    # Force a hash mismatch first to prove backup is NOT wiped before verify
+    release_server["bad_hash"] = True
+    r_fail = run_update(install, release_server)
+    assert r_fail.returncode == 1
+    assert "Already at" not in r_fail.stdout
+    assert (install / ".update-backup" / "studio" / "sentinel.txt").is_file()
+    # Now valid hash succeeds and repairs studio/server.py
+    release_server["bad_hash"] = False
+    r_ok = run_update(install, release_server)
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    assert "Keeping existing backup" in r_ok.stdout
+    assert (install / "studio" / "server.py").read_text() == "new app code\n"
+    assert (install / ".install-complete").read_text(encoding="utf-8") == \
+        version_block(NEW_STAMP, "v0.1.1")

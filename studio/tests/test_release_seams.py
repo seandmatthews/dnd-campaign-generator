@@ -92,8 +92,7 @@ def test_install_cmd_excludes_only_the_top_level_data_dir():
     text = INSTALL_CMD.read_text(encoding="ascii")
     mirror = next(ln for ln in text.splitlines()
                   if ln.startswith("robocopy"))
-    assert '/XD "%SRC%campaign-data"' in mirror, mirror
-    assert '/XD "%SRC%campaign-data" "%DEST%campaigns"' in mirror, mirror
+    assert '/XD "%SRC%campaign-data" "%DEST%\\campaign-data" "%DEST%\\campaigns"' in mirror, mirror
     assert "/XD campaign-data" not in mirror.replace(
         '/XD "%SRC%campaign-data"', ""), mirror  # the any-depth form
     # the legacy data is carried into the new home BEFORE the mirror runs
@@ -115,8 +114,8 @@ def test_export_cmd_runs_the_bundled_python_not_a_system_one():
     installed campaigns), and stay headless-drivable for the build's smoke
     (the closing pause skipped under STUDIO_NO_BROWSER, exit code kept)."""
     text = EXPORT_CMD.read_text(encoding="ascii")
-    assert '"%ROOT%runtime\\python\\python.exe" export_campaign.py' in text, \
-        "the bundled python, by full path"
+    assert '"%ROOT%runtime\\python\\python.exe" -X utf8 "%ROOT%studio\\export_campaign.py"' in text, \
+        "the bundled python, by full path, preserving caller CWD"
     # command lines only: rem/echo/title prose may say "python" — a bare
     # `python` COMMAND would need a system python the friend does not have
     code = "\n".join(
@@ -177,6 +176,16 @@ def test_export_cmd_executes_end_to_end_without_a_system_python(tmp_path):
          str(root / "runtime" / "python"), str(Path(sys.executable).parent)],
         capture_output=True, text=True)
     assert r.returncode == 0, f"junction failed: {r.stderr}"
+    pyvenv = Path(sys.prefix) / "pyvenv.cfg"
+    if pyvenv.is_file():
+        shutil.copy2(pyvenv, root / "runtime" / "pyvenv.cfg")
+        # venv python also looks for Lib/ beside pyvenv.cfg
+        venv_lib = Path(sys.prefix) / "Lib"
+        if venv_lib.is_dir():
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J",
+                 str(root / "runtime" / "Lib"), str(venv_lib)],
+                capture_output=True, text=True, check=True)
     camp = root / "campaign-data" / "campaigns" / "testvale"
     camp.mkdir(parents=True)
     (camp / "campaign.yaml").write_text(
@@ -191,7 +200,7 @@ def test_export_cmd_executes_end_to_end_without_a_system_python(tmp_path):
     env["STUDIO_NO_BROWSER"] = "1"  # the headless mode the build smoke uses
     out = tmp_path / "exports" / "testvale.zip"
     r = subprocess.run(
-        ["cmd", "/c", "export.cmd", "testvale", "--out", str(out)],
+        ["cmd", "/c", str(root / "export.cmd"), "testvale", "--out", str(out)],
         cwd=root, env=env, capture_output=True, text=True)
     assert r.returncode == 0, f"stdout: {r.stdout}\nstderr: {r.stderr}"
     assert out.is_file(), "the export zip landed where --out said"
@@ -268,10 +277,11 @@ def test_install_cmd_gates_the_fast_path_on_a_completion_stamp():
     assert 'if exist "%DEST%\\.install-complete"' in text
     assert 'fc /b "%DEST%\\.install-complete" "%SRC%VERSION"' in text
     mirror_at = text.index('robocopy "%SRC%." "%DEST%" /MIR')
-    fail_at = text.index("if errorlevel 8")
+    capture_at = text.index('set "RC=%ERRORLEVEL%"')
+    fail_at = text.index("if %RC% GEQ 8")
     stamp_at = text.index('copy /y "%SRC%VERSION" "%DEST%\\.install-complete"')
-    assert mirror_at < fail_at < stamp_at, \
-        "the stamp is only written when robocopy exits below 8"
+    assert mirror_at < capture_at < fail_at < stamp_at, \
+        "RC is captured before log write and stamp is only written when RC < 8"
 
 
 def test_install_cmd_preserves_an_installed_llm_env():
@@ -472,7 +482,7 @@ def test_install_cmd_update_contract_end_to_end(tmp_path):
         # for that parked chain forever (build_release.py's smoke does
         # the same).
         with (tmp_path / "install-cmd.out").open("w") as out:
-            return subprocess.run(["cmd", "/c", "install.cmd"],
+            return subprocess.run(["cmd", "/c", str(src / "install.cmd")],
                                   env=env, cwd=src, stdout=out,
                                   stderr=subprocess.STDOUT,
                                   timeout=300, check=False).returncode
@@ -574,3 +584,109 @@ def test_install_cmd_update_contract_end_to_end(tmp_path):
         "no-stamp run took the fast path"
     assert read(".install-complete") == v2 + "\n"
     assert read("studio/app.py") == "newer\n"
+
+
+# ------------------------------------------- ticket 74: batch safety pins
+
+@pytest.mark.skipif(sys.platform != "win32"
+                    or shutil.which("robocopy") is None,
+                    reason="install.cmd legacy campaigns guard — Windows")
+def test_install_cmd_preserves_legacy_campaigns_on_failed_move(tmp_path):
+    """When campaign-data\\campaigns already exists so the legacy move is
+    skipped (or fails), install.cmd's robocopy /MIR MUST NOT delete the
+    legacy %DEST%\\campaigns directory (ticket 74: fixed missing backslash
+    in '%DEST%\\campaigns')."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    free_port = s.getsockname()[1]
+    s.close()
+
+    src = tmp_path / "payload"
+    (src / "studio").mkdir(parents=True)
+    (src / "studio" / "app.py").write_text("v1\n", encoding="ascii")
+    (src / "VERSION").write_text("0.1.1+20261202000000+v0.2.0+atlas-0.7.1\n",
+                                 encoding="ascii")
+    (src / "launch.cmd").write_bytes(b"@echo off\r\nexit 0\r\n")
+    shutil.copy2(INSTALL_CMD, src / "install.cmd")
+
+    dest = tmp_path / "O'Brien (Home)"
+    (dest / "campaigns" / "oldcamp").mkdir(parents=True)
+    (dest / "campaigns" / "oldcamp" / "campaign.yaml").write_text(
+        "name: oldcamp\n", encoding="ascii")
+    (dest / "campaign-data" / "campaigns" / "newcamp").mkdir(parents=True)
+    (dest / "campaign-data" / "campaigns" / "newcamp" / "campaign.yaml") \
+        .write_text("name: newcamp\n", encoding="ascii")
+
+    env = {**os.environ, "CAMPAIGN_STUDIO_HOME": str(dest) + "\\",
+           "STUDIO_NO_BROWSER": "1", "STUDIO_PORT": str(free_port)}
+    with (tmp_path / "install.out").open("w") as out:
+        rc = subprocess.run(["cmd", "/c", str(src / "install.cmd")],
+                            env=env, cwd=src, stdout=out,
+                            stderr=subprocess.STDOUT, timeout=300,
+                            check=False).returncode
+    assert rc == 0, (tmp_path / "install.out").read_text(errors="replace")
+    assert (dest / "campaigns" / "oldcamp" / "campaign.yaml").is_file(), \
+        "legacy campaigns\\ must survive /MIR when not moved"
+    assert (dest / "campaign-data" / "campaigns" / "newcamp" /
+            "campaign.yaml").is_file(), \
+        "campaign-data\\ must survive /MIR even when payload omits seed"
+
+
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="export.cmd CWD check — Windows")
+def test_export_cmd_preserves_caller_cwd(tmp_path):
+    """Relative --out paths resolve against the caller's CWD, never
+    %ROOT%studio\\ (which robocopy /MIR deletes on update)."""
+    root = tmp_path / "bundle"
+    shutil.copytree(STUDIO, root / "studio",
+                    ignore=shutil.ignore_patterns("logs", "tests",
+                                                  "__pycache__"))
+    shutil.copy2(EXPORT_CMD, root / "export.cmd")
+    (root / "runtime").mkdir()
+    r = subprocess.run(
+        ["cmd", "/c", "mklink", "/J",
+         str(root / "runtime" / "python"), str(Path(sys.executable).parent)],
+        capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    pyvenv = Path(sys.prefix) / "pyvenv.cfg"
+    if pyvenv.is_file():
+        shutil.copy2(pyvenv, root / "runtime" / "pyvenv.cfg")
+        venv_lib = Path(sys.prefix) / "Lib"
+        if venv_lib.is_dir():
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J",
+                 str(root / "runtime" / "Lib"), str(venv_lib)],
+                capture_output=True, text=True, check=True)
+    camp = root / "campaign-data" / "campaigns" / "testvale"
+    camp.mkdir(parents=True)
+    (camp / "campaign.yaml").write_text("name: testvale\n", encoding="utf-8")
+
+    caller_dir = tmp_path / "caller"
+    caller_dir.mkdir()
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() != "PATH" and k.upper() != "CAMPAIGN_DATA_ROOT"}
+    env["STUDIO_NO_BROWSER"] = "1"
+    r = subprocess.run(
+        ["cmd", "/c", str(root / "export.cmd"), "testvale",
+         "--out", "rel-backup.zip"],
+        cwd=caller_dir, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, f"stdout: {r.stdout}\nstderr: {r.stderr}"
+    assert (caller_dir / "rel-backup.zip").is_file()
+    assert not (root / "studio" / "rel-backup.zip").exists()
+
+
+def test_launch_and_start_bat_hardening():
+    """launch.cmd passes ROOT to PowerShell via env var (no single-quote
+    injection) and uses -X utf8; start.bat validates Python >= 3.10 and
+    uses choice instead of injectable set /p."""
+    launch = (RELEASE / "templates" / "launch.cmd").read_text(encoding="utf-8")
+    assert "$env:CS_ROOT" in launch
+    assert "'%ROOT%" not in launch
+    assert "-X utf8 server.py" in launch and "-X utf8 run.py" in launch
+    assert "if not errorlevel 1 type nul >" in launch
+
+    start = (STUDIO / "start.bat").read_text(encoding="utf-8")
+    assert "version_info >= (3, 10)" in start
+    assert "set /p" not in start.lower()
+    assert "choice /C YN" in start
+    assert "exit /b 1" in start[start.index("choice /C YN"):start.index(":boot")]

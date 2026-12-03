@@ -9,6 +9,7 @@ rem install home (used by the build's own smoke tests).
 
 set "DEST=%LOCALAPPDATA%\Campaign Studio"
 if defined CAMPAIGN_STUDIO_HOME set "DEST=%CAMPAIGN_STUDIO_HOME%"
+if "%DEST:~-1%"=="\" set "DEST=%DEST:~0,-1%"
 set "SRC=%~dp0"
 
 rem Never mirror over a running Studio (ticket 57): a live install holds
@@ -21,10 +22,10 @@ if defined STUDIO_PORT set "PROBE_PORT=%STUDIO_PORT%"
 netstat -ano | findstr /C:":%PROBE_PORT% " | findstr /C:"LISTENING" >nul 2>&1
 if not errorlevel 1 (
   echo.
-  echo   Campaign Studio looks like it is still running ^(port %PROBE_PORT%^).
+  echo   Campaign Studio looks like it is still running ^(port "%PROBE_PORT%"^).
   echo   Close its console window first, then run the installer again -
   echo   updating while it is open leaves a half-copied install.
-  echo [%DATE% %TIME%] refused: a studio is listening on port %PROBE_PORT% >> "%DEST%\install-log.txt"
+  echo [%DATE% %TIME%] refused: a studio is listening on port "%PROBE_PORT%" >> "%DEST%\install-log.txt"
   if not defined STUDIO_NO_BROWSER pause
   exit /b 1
 )
@@ -49,14 +50,14 @@ if exist "%DEST%\VERSION" if exist "%DEST%\.install-complete" if exist "%DEST%\l
 
 echo.
 echo   Installing Campaign Studio into:
-echo     %DEST%
+echo     "%DEST%"
 echo   Copying the program files - once per version, please wait...
 echo.
 rem Upgrade from a pre-campaign-data install (ticket 35): carry the old
 rem campaigns\ into the new data home ONCE, visibly, BEFORE the mirror -
 rem /MIR would otherwise delete it (it is not in the payload anymore).
 if exist "%DEST%\campaigns" if not exist "%DEST%\campaign-data\campaigns" (
-  echo   Moving your campaigns into %DEST%\campaign-data ...
+  echo   Moving your campaigns into "%DEST%\campaign-data" ...
   if not exist "%DEST%\campaign-data" mkdir "%DEST%\campaign-data"
   move "%DEST%\campaigns" "%DEST%\campaign-data\campaigns" >nul
   if errorlevel 1 (
@@ -67,28 +68,26 @@ if exist "%DEST%\campaigns" if not exist "%DEST%\campaign-data\campaigns" (
   )
   echo [%DATE% %TIME%] legacy campaigns\ migration attempted >> "%DEST%\install-log.txt"
 )
-rem /XD with the FULL source path excludes exactly the top-level data dir
-rem (a bare "campaign-data" name would exclude same-named dirs at ANY depth,
-rem so a nested campaign-data/ would silently stop mirroring), and it still
-rem keeps /MIR from ever touching the installed data dir. The old
-rem campaigns\ dest path stays excluded too: if the move above could not
-rem run, the mirror must not destroy it.
+rem /XD with FULL paths excludes exactly the top-level data dir on both
+rem sides (a bare "campaign-data" name would exclude same-named dirs at
+rem ANY depth, so a nested campaign-data/ would silently stop mirroring),
+rem and keeps /MIR from ever touching the installed data dir even if a
+rem payload carries no empty seed. The old campaigns\ dest path stays
+rem excluded too: if the move above could not run, /MIR must not destroy
+rem it.
 rem The friend's llm.env must survive updates too, once it exists (ticket
 rem 57). /XF takes the BARE name here - the exclusion forms that match
 rem /XD's full-path trick do NOT work for files: robocopy ignores a full
 rem DEST path (the payload's copy still overwrote the file in testing),
 rem and a full SOURCE path stops the copy but not the /MIR extra-DELETION
-rem when a keyless payload ships without an llm.env. The bare name
-rem excludes llm.env at any depth, which is fine - the payload carries
-rem exactly one, at its root - and a first install (no file yet) still
-rem seeds it from the payload, because the exclusion only exists when an
-rem installed copy does.
+rem when a keyless payload ships without an llm.env.
 set "KEEP_KEY="
 if exist "%DEST%\llm.env" set "KEEP_KEY=/XF llm.env"
-robocopy "%SRC%." "%DEST%" /MIR /XD "%SRC%campaign-data" "%DEST%campaigns" %KEEP_KEY% /R:5 /W:2 /NFL /NDL /NJH /NJS /NP >nul
-echo [%DATE% %TIME%] robocopy exit %ERRORLEVEL% >> "%DEST%\install-log.txt"
-if errorlevel 8 (
-  echo   Some files could not be copied ^(exit %ERRORLEVEL%^).
+robocopy "%SRC%." "%DEST%" /MIR /XD "%SRC%campaign-data" "%DEST%\campaign-data" "%DEST%\campaigns" %KEEP_KEY% /R:5 /W:2 /NFL /NDL /NJH /NJS /NP >nul
+set "RC=%ERRORLEVEL%"
+echo [%DATE% %TIME%] robocopy exit %RC% >> "%DEST%\install-log.txt"
+if %RC% GEQ 8 (
+  echo   Some files could not be copied ^(exit %RC%^).
   echo   Trying to start anyway - if the Studio does not come up, close
   echo   everything and run the installer again. This run is NOT marked
   echo   complete, so the next run of the same exe recopies everything.

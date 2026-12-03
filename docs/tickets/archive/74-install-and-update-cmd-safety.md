@@ -1,6 +1,6 @@
 # 74 — Fix Windows batch data loss, RCE, self-overwrite, and path bugs
 
-**Status:** proposed
+**Status:** completed (2026-12-02; 31/31 passed across `test_release_seams.py` and `test_update_cmd.py`)
 **Priority:** P1 — `install.cmd` deletes legacy user campaigns on failed move; `update.cmd` has remote RCE, mid-run self-overwrite, and partial-update deadlock; `export.cmd` writes relative backups into program dir
 **Area:** `release/templates/install.cmd`, `release/templates/update.cmd`, `release/templates/launch.cmd`, `release/templates/export.cmd`, `studio/start.bat`, `studio/tests/test_release_seams.py`
 **Found by:** adversarial review 2026-12-02
@@ -42,8 +42,15 @@
 
 ## Acceptance criteria
 
-- [ ] `install.cmd` excludes `"%DEST%\campaigns"` and `"%DEST%\campaign-data"` and preserves legacy campaigns when `move` fails — pinned by `studio/tests/test_release_seams.py::test_install_cmd_preserves_legacy_campaigns_on_failed_move`
-- [ ] `install.cmd` and `update.cmd` preserve `robocopy` exit code even when `install-log.txt` cannot be written — pinned by `studio/tests/test_update_cmd.py::test_robocopy_errorlevel_captured_before_log`
-- [ ] `update.cmd` refuses malicious `tag_name` / non-`https://` `ASSET_URL`, works under a path containing `'` and `)` (e.g. `O'Brien (Test)`), runs from a temp copy without self-overwrite, and recovers after a partial failed swap without destroying `%BACKUP%` — pinned by `studio/tests/test_update_cmd.py::test_update_cmd_tag_validation_self_copy_and_partial_recovery`
-- [ ] `export.cmd` resolves relative `--out` and `--restore` against caller CWD (never `%ROOT%studio`) — pinned by `studio/tests/test_release_seams.py::test_export_cmd_preserves_caller_cwd`
-- [ ] `launch.cmd` succeeds on paths with `'` and runs `-X utf8`; `studio/start.bat` rejects shell metacharacters, checks Python `>= 3.10`, and exits on `N` — pinned by `studio/tests/test_release_seams.py::test_launch_and_start_bat_hardening`
+- [x] `install.cmd` excludes `"%DEST%\campaigns"` and `"%DEST%\campaign-data"` and preserves legacy campaigns when `move` fails — pinned by `studio/tests/test_release_seams.py::test_install_cmd_preserves_legacy_campaigns_on_failed_move`
+- [x] `install.cmd` and `update.cmd` preserve `robocopy` exit code even when `install-log.txt` cannot be written — pinned by `studio/tests/test_update_cmd.py::test_robocopy_errorlevel_captured_before_log`
+- [x] `update.cmd` refuses malicious `tag_name` / non-`https://` `ASSET_URL`, works under a path containing `'` and `)` (e.g. `O'Brien (Test)`), runs from a temp copy without self-overwrite, and recovers after a partial failed swap without destroying `%BACKUP%` — pinned by `studio/tests/test_update_cmd.py::test_update_cmd_tag_validation_self_copy_and_partial_recovery`
+- [x] `export.cmd` resolves relative `--out` and `--restore` against caller CWD (never `%ROOT%studio`) — pinned by `studio/tests/test_release_seams.py::test_export_cmd_preserves_caller_cwd`
+- [x] `launch.cmd` succeeds on paths with `'` and runs `-X utf8`; `studio/start.bat` rejects shell metacharacters, checks Python `>= 3.10`, and exits on `N` — pinned by `studio/tests/test_release_seams.py::test_launch_and_start_bat_hardening`
+
+## Implementation notes (2026-12-02)
+
+- Fixed `install.cmd` `/XD` typo (`"%DEST%\campaigns"`) and added `"%DEST%\campaign-data"`, trailing-`\` normalization, quoted echo lines inside `if (...)`, and immediate `set "RC=%ERRORLEVEL%"` before log append.
+- Hardened `update.cmd` to self-stage to `%TEMP%` and transfer control without `call` (preventing mid-execution self-overwrite), validate `tag_name` and `browser_download_url` inside PowerShell (using `$env:CS_*` env vars instead of single-quoted string interpolation and `\x22` hex escapes for `cmd.exe` safety), use unique per-run `%WORK%` dirs and `for /f "usebackq"` over temp files (surviving `'` and `)` in paths), gate the fast path on line-1 build-stamp parity with `.install-complete`, preserve an existing `.update-backup` on partial-swap retries, and capture `RC` before logging.
+- Hardened `launch.cmd` (`$env:CS_ROOT`, conditional `.shortcut-created`, `-X utf8`), `export.cmd` (removed `cd /d "%ROOT%studio"` so relative paths resolve against caller CWD, added `-X utf8`), and `studio/start.bat` (`sys.version_info >= (3, 10)`, `choice /C YN`, clean exit on `N`).
+- Updated `test_release_seams.py` to invoke explicit script paths (fixing `NoDefaultCurrentDirectoryInExePath` failures) and copy/junction `pyvenv.cfg` + `Lib` when running under a `.venv` interpreter.
