@@ -160,15 +160,15 @@
       host.appendChild(S.emptyState('No entities recorded yet.'));
       return;
     }
-    const table = S.el(
-      '<table class="data-table"><thead>' +
+    const scroll = S.el(
+      '<div class="table-scroll"><table class="data-table"><thead>' +
         '<tr><th>Name</th><th>Kind</th><th>Note</th><th>Aliases</th></tr>' +
-      '</thead><tbody></tbody></table>'
+      '</thead><tbody></tbody></table></div>'
     );
-    const body = table.querySelector('tbody');
+    const body = scroll.querySelector('tbody');
     entries.forEach((e) => {
       const row = S.el(
-        '<tr' + (e.file ? ' class="entity-row" title="Open page"' : '') + '>' +
+        '<tr' + (e.file ? ' class="entity-row" tabindex="0" role="button" title="Open page"' : '') + '>' +
           '<td class="strong">' + S.esc(e.name) + '</td>' +
           '<td>' + S.esc(e.kind || '—') + '</td>' +
           '<td>' + S.esc(e.note || '—') + '</td>' +
@@ -178,11 +178,18 @@
       if (e.file) {
         // page-backed: the stem is the URL piece (routes never touch a shell)
         const page = String(e.file).replace(/^lore\/entities\//, '').replace(/\.md$/, '');
-        row.addEventListener('click', () => openEntityPage(page, host));
+        const open = () => openEntityPage(page, host);
+        row.addEventListener('click', open);
+        row.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            if (typeof ev.preventDefault === 'function') ev.preventDefault();
+            open();
+          }
+        });
       }
       body.appendChild(row);
     });
-    host.appendChild(table);
+    host.appendChild(scroll);
     const panel = S.el('<div class="entity-page-host"></div>');
     host.appendChild(panel);
   }
@@ -246,7 +253,16 @@
             // so this click was dead (found 2026-09-25)
             li.style.cursor = 'pointer';
             li.title = 'Read in the Simulation tab';
-            li.addEventListener('click', () => S.showTab('sim'));
+            li.setAttribute('tabindex', '0');
+            li.setAttribute('role', 'button');
+            const goSim = () => S.showTab('sim');
+            li.addEventListener('click', goSim);
+            li.addEventListener('keydown', (ev) => {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                if (typeof ev.preventDefault === 'function') ev.preventDefault();
+                goSim();
+              }
+            });
           }
           list.appendChild(li);
         });
@@ -294,10 +310,28 @@
       if (i === 0) opt.selected = true;
       select.appendChild(opt);
     });
-    area.value = String(style[files[0]] == null ? '' : style[files[0]]);
+    let currentFile = files[0];
+    let dirty = false;
+    area.value = String(style[currentFile] == null ? '' : style[currentFile]);
+    area.addEventListener('input', () => {
+      dirty = area.value !== String(style[currentFile] == null ? '' : style[currentFile]);
+    });
 
-    select.addEventListener('change', () => {
-      area.value = String(style[select.value] == null ? '' : style[select.value]);
+    select.addEventListener('change', async () => {
+      const nextFile = select.value;
+      if (dirty) {
+        const ok = await S.confirmRun(
+          'Discard unsaved edits to ' + currentFile + '?',
+          'Unsaved edits'
+        );
+        if (!ok) {
+          select.value = currentFile;
+          return;
+        }
+      }
+      currentFile = nextFile;
+      dirty = false;
+      area.value = String(style[currentFile] == null ? '' : style[currentFile]);
     });
 
     saveBtn.addEventListener('click', async () => {
@@ -311,6 +345,7 @@
           body: { text: area.value }
         });
         style[file] = area.value;
+        dirty = false;
         S.toast('Saved ' + file, 'ok');
       } catch (err) {
         errBox.innerHTML = '';
@@ -468,7 +503,7 @@
             '<label class="field"><span class="field-label">Culture</span>' +
               '<input type="text" class="input culture-input" placeholder="e.g. Shadian"></label>' +
             '<label class="field field-narrow"><span class="field-label">Count</span>' +
-              '<input type="number" class="input count-input" min="1" max="50" value="8"></label>' +
+              '<input type="number" class="input count-input" min="1" max="50" step="1" value="8"></label>' +
             '<button type="submit" class="btn btn-primary">Suggest names</button>' +
           '</form>' +
           '<div class="form-error"></div>' +
@@ -503,7 +538,7 @@
       const culture = cultureIn.value.trim();
       if (!culture || btn.disabled) return;
       const camp = S.state.campaign;
-      const count = Math.max(1, Math.min(50, Number(countIn.value) || 8));
+      const count = Math.max(1, Math.min(50, Math.floor(Number(countIn.value) || 8)));
       btn.disabled = true;
       const ok = await S.confirmRun(
         'Suggest names with the LLM? This spends a few API credits.'
@@ -825,8 +860,8 @@
         copyBtn.disabled = false;
         copyBtn.removeAttribute('title');
       }
-      if (p && p.obsidian_uri) {
-        openLink.href = String(p.obsidian_uri); // property set: never parsed as markup
+      if (p && typeof p.obsidian_uri === 'string' && /^obsidian:\/\//i.test(p.obsidian_uri)) {
+        openLink.href = p.obsidian_uri; // property set: never parsed as markup
         openLink.classList.remove('hidden');
       }
       if (p && p.obsidian_registered) {
@@ -859,7 +894,7 @@
         '<p class="panel-note">Run the campaign at the table: the battlemaps ' +
           'you generate run as-is in <a href="https://github.com/atlas-vtt/atlas-vtt" target="_blank" rel="noopener">Atlas VTT</a>, ' +
           'and the session&rsquo;s story comes home through the Review queue. ' +
-          '<a href="/atlas">ATLAS.md</a> is the full walkthrough &mdash; every ' +
+          '<a href="/atlas" target="_blank" rel="noopener">ATLAS.md</a> is the full walkthrough &mdash; every ' +
           'step here has its manual twin there.</p>' +
         '<div class="form-block">' +
           '<p class="muted form-note table-status">Checking the table setup&hellip;</p>' +
@@ -1084,7 +1119,7 @@
           const due = questDueLabel(q);
           const li = S.el(
             '<li class="quest-row' + (q.overdue ? ' quest-overdue' : '') +
-              '" title="Open page">' +
+              '" tabindex="0" role="button" title="Open page">' +
               '<strong class="quest-name">' + S.esc(q.name || q.page) + '</strong>' +
               (q.given_by ? '<span class="pill">by ' + S.esc(q.given_by) + '</span>' : '') +
               (due ? '<span class="pill pill-when">' + S.esc(due) + '</span>' : '') +
@@ -1095,7 +1130,14 @@
             '</li>'
           );
           // the existing lore-page view: the stem is the URL piece
-          li.addEventListener('click', () => openEntityPage(q.page, body));
+          const openQuest = () => openEntityPage(q.page, body);
+          li.addEventListener('click', openQuest);
+          li.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              if (typeof ev.preventDefault === 'function') ev.preventDefault();
+              openQuest();
+            }
+          });
           list.appendChild(li);
         });
         groups.appendChild(list);
@@ -1186,6 +1228,10 @@
       geographyDigest(geo, geoBody);
     }).catch((err) => {
       geoBody.innerHTML = '';
+      if (err && err.status === 404) {
+        geoBody.appendChild(S.emptyState('No geography yet — generate a world on the Maps tab.'));
+        return;
+      }
       geoBody.appendChild(S.errorPanel(err, 'World geography could not be loaded.'));
     });
 

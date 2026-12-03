@@ -38,35 +38,48 @@
   }
 
   /* Two-step confirm for destructive buttons: first click arms, second
-     within 4 s fires. No server-side modal state (design D5 note). */
+     within 4 s fires. Disarms immediately on the second click so a fast
+     failure cannot leave the button stuck armed (ticket 86). */
+  function disarm(btn) {
+    if (btn._armTimer) { clearTimeout(btn._armTimer); btn._armTimer = null; }
+    delete btn.dataset.armed;
+    if (btn.dataset.label != null) btn.textContent = btn.dataset.label;
+    btn.classList.remove('btn-armed');
+  }
+
   function armed(btn) {
-    if (btn.dataset.armed) return true;
+    if (btn.dataset.armed) {
+      disarm(btn);
+      return true;
+    }
     btn.dataset.armed = '1';
     btn.dataset.label = btn.textContent;
     btn.textContent = 'Really delete?';
     btn.classList.add('btn-armed');
     btn.setAttribute('aria-live', 'assertive'); // the second chance must be announced
-    setTimeout(() => {
+    btn._armTimer = setTimeout(() => {
+      btn._armTimer = null;
       if (!btn.isConnected) return;
-      delete btn.dataset.armed;
-      btn.textContent = btn.dataset.label;
-      btn.classList.remove('btn-armed');
+      disarm(btn);
     }, 4000);
     return false;
   }
 
   async function act(path, body, errEl) {
-    const resp = await S.api(S.campUrl('/review/' + path), { method: 'POST', body: body });
+    const camp = S.state.campaign;
+    const resp = await S.api(S.campUrl('/review/' + path, camp), { method: 'POST', body: body });
     const n = resp && (path === 'approve' ? resp.approved : resp.deleted);
     S.toast((path === 'approve' ? 'Approved ' : 'Deleted ') +
       (n != null ? n : '?') + (n === 1 ? ' entry' : ' entries'), 'ok');
     const snap = resp && resp.snapshot;
-    if (snap && (snap.state === 'failed' || snap.state === 'unavailable')) {
+    if (snap && snap.state === 'failed') {
       // the files changed fine; only the undo-trail commit did not happen
-      S.toast('Published, but the history snapshot ' + snap.state +
+      // (gitless state === 'unavailable' has no Retry button — never tell
+      // the DM to click a suppressed button, ticket 86)
+      S.toast('Published, but the history snapshot failed' +
         ' — use the Retry snapshot button at the top of this tab.', 'error');
     }
-    S.rerenderIfCurrent('review'); // refresh: the queue is the file state
+    S.rerenderIfCurrent('review', camp); // refresh: the queue is the file state
   }
 
   function actionButtons(item, revision) {
@@ -143,7 +156,8 @@
     if (item.kind === 'lore-page') {
       // page drafts are markdown the moment they land: the one-line pointer
       // to the outside editor (no in-app editor, by ruling)
-      const uri = obsidian && obsidian.obsidian_uri;
+      const rawUri = obsidian && obsidian.obsidian_uri;
+      const uri = (typeof rawUri === 'string' && /^obsidian:\/\//i.test(rawUri)) ? rawUri : null;
       card.appendChild(S.el(
         '<p class="panel-note review-obsidian-pointer">Approve, then ' +
           (uri

@@ -22,7 +22,7 @@
     if (!Array.isArray(tail)) tail = [];
     if (seen > tail.length ||
         (last !== null && seen > 0 && tail[seen - 1] !== last)) {
-      var idx = last !== null ? tail.indexOf(last) : -1;
+      var idx = last !== null ? tail.lastIndexOf(last) : -1;
       seen = idx === -1 ? 0 : idx + 1;
     }
     while (seen < tail.length) {

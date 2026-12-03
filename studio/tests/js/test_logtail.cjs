@@ -68,6 +68,15 @@ check('shrinking window (job log reset) replays safely', () => {
   assert.deepStrictEqual(r.lines, ['x']);
 });
 
+check('repeated lines in a rotating window anchor on lastIndexOf (no duplicate replay)', () => {
+  // Window rotated under us so tail[3] !== 'ok', and 'ok' appears twice;
+  // indexOf('ok') would hit index 0 and replay 'b', 'ok', 'c'.
+  const r = mergeLogTail(['ok', 'b', 'ok', 'c'], { seen: 4, last: 'ok' });
+  assert.deepStrictEqual(r.lines, ['c']);
+  assert.strictEqual(r.cursor.last, 'c');
+  assert.strictEqual(r.cursor.seen, 4);
+});
+
 if (failures) {
   console.log(`${failures} logtail test(s) failed`);
   process.exit(1);

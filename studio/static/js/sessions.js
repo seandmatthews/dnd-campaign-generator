@@ -103,7 +103,40 @@
 
   /* ---------- suggestion cards ---------- */
 
-  function card(sug, draft, sim, editMode) {
+  function disclosureSelect(sug, draft, facts, disabled) {
+    const cur = sug.fact_id
+      ? ('fact:' + sug.fact_id)
+      : (sug.fact_suggestion ? ('sug:' + sug.fact_suggestion) : '');
+    let opts = '<option value="">— unresolved — pick a fact —</option>';
+    const seen = new Set();
+    (facts || []).forEach((f) => {
+      if (!f || !f.id || f.status === 'superseded') return;
+      const val = 'fact:' + f.id;
+      seen.add(val);
+      const preview = String(f.text || '').slice(0, 80);
+      opts += '<option value="' + S.esc(val) + '"' + (cur === val ? ' selected' : '') + '>' +
+        S.esc(String(f.id) + (preview ? ' — ' + preview : '')) + '</option>';
+    });
+    const draftSugs = (draft && Array.isArray(draft.suggestions)) ? draft.suggestions : [];
+    draftSugs.forEach((ds) => {
+      if (!ds || ds.kind !== 'knowledge_fact' || !ds.id) return;
+      const val = 'sug:' + ds.id;
+      seen.add(val);
+      const preview = String(ds.text || '').slice(0, 80);
+      opts += '<option value="' + S.esc(val) + '"' + (cur === val ? ' selected' : '') + '>' +
+        S.esc('new fact (' + ds.id + ')' + (preview ? ' — ' + preview : '')) + '</option>';
+    });
+    if (cur && !seen.has(cur)) {
+      const label = sug.fact_id
+        ? ('existing fact ' + sug.fact_id)
+        : ('new fact from ' + sug.fact_suggestion);
+      opts += '<option value="' + S.esc(cur) + '" selected>' + S.esc(label) + '</option>';
+    }
+    return '<select class="input ssn-disc-target"' + (disabled ? ' disabled' : '') + '>' +
+      opts + '</select>';
+  }
+
+  function card(sug, draft, sim, facts) {
     const factions = (sim.factions || []);
     const places = (sim.places || []);
     const val = sug.validation || [];
@@ -173,12 +206,8 @@
         '<label><input type="checkbox" class="ssn-confirm-vis" data-id="' + S.esc(sug.id) + '" ' +
         (confirmed.knowledge_visibility ? 'checked' : '') + '> I confirm a visibility beyond DM-only</label></div>';
     } else if (isDisc) {
-      const target = sug.fact_id
-        ? 'existing fact <code>' + S.esc(sug.fact_id) + '</code>'
-        : sug.fact_suggestion
-          ? 'new fact from <code>' + S.esc(sug.fact_suggestion) + '</code>'
-          : '<strong>unresolved — pick a fact below</strong>';
-      body += '<div class="ssn-field ssn-grow"><label>discloses</label><span>' + target + '</span></div>';
+      body += '<div class="ssn-field ssn-grow"><label>discloses</label>' +
+        disclosureSelect(sug, draft, facts, accepted) + '</div>';
     }
 
     // evidence + validation, always visible — the quotation is the point
@@ -266,7 +295,12 @@
   /* ---------- one session's detail view ---------- */
 
   async function sessionDetail(root, sid, sim) {
-    const detail = await S.api(camp() + 'sessions/' + encodeURIComponent(sid));
+    const base = camp();
+    const [detail, knResp] = await Promise.all([
+      S.api(base + 'sessions/' + encodeURIComponent(sid)),
+      S.api(base + 'knowledge').catch(() => ({ facts: [] }))
+    ]);
+    const facts = (knResp && Array.isArray(knResp.facts)) ? knResp.facts : [];
     const sess = detail.session;
     const notes = detail.notes || [];
     const drafts = detail.drafts || [];
@@ -281,18 +315,18 @@
     const draft = drafts.length ? drafts[drafts.length - 1] : null;
     let cards = '';
     if (draft) {
-      cards = (draft.suggestions || []).map((s) => card(s, draft, sim)).join('');
+      cards = (draft.suggestions || []).map((s) => card(s, draft, sim, facts)).join('');
     }
 
     const panel = S.el(
       '<div class="tab-root ssn-detail">' +
         '<button type="button" class="btn ssn-back">&larr; All sessions</button>' +
         '<h3 class="panel-title">' + S.esc(sess.title || sid) + '</h3>' +
-        '<p class="panel-note muted">session <code>' + S.esc(sid) + '</code> · event week ' +
+        '<p class="panel-note muted ssn-meta">session <code>' + S.esc(sid) + '</code> · event week ' +
           S.esc(String(sess.event_week)) +
           (sess.future_reason ? ' · future-dated: ' + S.esc(sess.future_reason) : '') +
-          ' · ' + (draft ? 'draft <code>' + S.esc(draft.draft_id) + '</code> (revision ' +
-            S.esc(String(draft.revision)) + ')' : 'no draft yet') + '</p>' +
+          ' · ' + (draft ? 'draft <code>' + S.esc(draft.draft_id) + '</code> (<span class="ssn-rev">revision ' +
+            S.esc(String(draft.revision)) + '</span>)' : 'no draft yet') + '</p>' +
         (draft && draft.extraction_findings && draft.extraction_findings.length
           ? '<details class="proposal-findings"><summary>Extraction notes (' +
             draft.extraction_findings.length + ')</summary>' +
@@ -312,9 +346,9 @@
             '<div class="ssn-cards">' +
               (cards ||
                 (draft
-                  ? '<p class="muted">No suggestions yet — extract from the notes ' +
+                  ? '<p class="muted ssn-empty-note">No suggestions yet — extract from the notes ' +
                     '(costs one metered LLM call) or add cards by hand below.</p>'
-                  : '<p class="muted">No draft yet — extract from the notes (one ' +
+                  : '<p class="muted ssn-empty-note">No draft yet — extract from the notes (one ' +
                     'metered LLM call) or start a manual draft:</p>' +
                     kindPicker('ssn-new-kind', 'Start a manual draft'))) +
             '</div>' +
@@ -326,6 +360,7 @@
               '<span class="muted form-note">Prepare stages ONE proposal on the ' +
               'Simulation tab — nothing in the campaign changes until you accept it there.</span>' +
             '</div>' +
+            '<pre class="log-tail hidden ssn-extract-log"></pre>' +
             '<div class="proposal-error"></div>' +
           '</section>' +
         '</div>' +
@@ -355,10 +390,13 @@
     const addSel = panel.querySelector('.ssn-add-kind');
     if (addSel) {
       panel.querySelector('.ssn-add-kind-btn').addEventListener('click', () => {
+        const cardsHost = panel.querySelector('.ssn-cards');
+        const emptyNote = cardsHost.querySelector('.ssn-empty-note');
+        if (emptyNote) emptyNote.remove();
         const sug = blankSuggestion(addSel.value);
-        const cardEl = S.el(card(sug, draft, sim));
+        const cardEl = S.el(card(sug, draft, sim, facts));
         cardEl.__new = sug;
-        panel.querySelector('.ssn-cards').appendChild(cardEl);
+        cardsHost.appendChild(cardEl);
       });
     }
     const newSel = panel.querySelector('.ssn-new-kind');
@@ -413,14 +451,15 @@
       }
     });
 
-    // extract (explicit, metered). One in-flight guard: repeated clicks
-    // each spent a provider call while the first was still running
-    // (ticket 63) — the disable gates the whole confirm-plus-run.
+    // extract (explicit, metered). Routed through S.runJob so queued runs get
+    // the queue banner (alongside the header queue strip), Cancel button, log
+    // tail, and honest cancel handling (tickets 63, 86).
+    const extractLog = panel.querySelector('.ssn-extract-log');
     panel.querySelector('.ssn-extract').addEventListener('click', async () => {
       const btn = panel.querySelector('.ssn-extract');
       if (btn.disabled) return;
       const campName = S.state.campaign;
-      const base = camp();
+      const reqBase = camp();
       btn.disabled = true;
       const ok = await S.confirmRun(
         'Extraction asks the configured model once to map the notes onto ' +
@@ -430,27 +469,23 @@
       if (!ok) { btn.disabled = false; return; }
       const failKey = (campName || '') + '/' + sid;
       try {
-        const r = await S.api(base + 'sessions/' + encodeURIComponent(sid) +
-          '/extract', { method: 'POST', body: { confirm: true } });
-        S.toast('Extracting — the queue strip under the header shows it ' +
-          'running.', 'ok');
-        // pollJob resolves with the job's RESULT itself (already unwrapped)
-        const result = await S.pollJob(r.job_id);
+        const result = await S.runJob({
+          path: reqBase + 'sessions/' + encodeURIComponent(sid) + '/extract',
+          body: { confirm: true },
+          btn: btn, errBox: errBox, log: S.makeLogBox(extractLog),
+          failLabel: 'Extraction failed'
+        });
+        if (!result) return;
         extractFailures.delete(failKey);
         S.toast('Extraction staged ' + (result.suggestions || 0) +
           ' suggestion(s) — review the cards.', 'ok');
         S.rerenderIfCurrent('sessions', campName);
       } catch (err) {
-        if (err && err.cancelled) {
-          btn.disabled = false;
-          return;
-        }
+        if (err && err.cancelled) return;
         extractFailures.set(failKey, err);
         if (S.state.campaign === campName) {
           if (failBox) { failBox.innerHTML = ''; failBox.appendChild(S.errorPanel(err)); }
-          errBox.textContent = (err && err.error) || 'Extraction failed.';
         }
-        btn.disabled = false; // a failed extract can be retried
       }
     });
 
@@ -472,6 +507,20 @@
         cardEl.querySelectorAll('.ssn-edit').forEach((inp) => {
           card.edits[inp.getAttribute('data-field')] = inp.value;
         });
+        const discSel = cardEl.querySelector('.ssn-disc-target');
+        if (discSel) {
+          const val = String(discSel.value || '');
+          if (val.indexOf('fact:') === 0) {
+            card.edits.fact_id = val.slice(5);
+            card.edits.fact_suggestion = null;
+          } else if (val.indexOf('sug:') === 0) {
+            card.edits.fact_id = null;
+            card.edits.fact_suggestion = val.slice(4);
+          } else {
+            card.edits.fact_id = null;
+            card.edits.fact_suggestion = null;
+          }
+        }
         const grade = cardEl.querySelector('.ssn-confirm-grade');
         if (grade) card.confirmed.resource_grade = grade.checked;
         const vis = cardEl.querySelector('.ssn-confirm-vis');
@@ -533,6 +582,26 @@
       prepBtn.disabled = true;
       try {
         const saved = await saveDraft();
+        // Sync local draft state immediately after saveDraft() succeeds so if
+        // /prepare 409s (e.g. awaiting review), a retry sends the new revision
+        // and minted suggestion ids instead of hitting a stale-revision 409.
+        if (saved && saved.revision != null) {
+          draft.revision = saved.revision;
+          const revEl = panel.querySelector('.ssn-rev');
+          if (revEl) revEl.textContent = 'revision ' + String(saved.revision);
+        }
+        if (saved && Array.isArray(saved.suggestions)) {
+          draft.suggestions = saved.suggestions;
+          const cardEls = panel.querySelectorAll('.ssn-card');
+          cardEls.forEach((cardEl, idx) => {
+            const minted = saved.suggestions[idx] && saved.suggestions[idx].id;
+            if (minted) {
+              const chk = cardEl.querySelector('.ssn-check');
+              if (chk) chk.setAttribute('data-id', String(minted));
+              delete cardEl.__new;
+            }
+          });
+        }
         const checked = S.prepareSelection(cards, saved.suggestions);
         if (!checked.length) {
           errBox.textContent =
@@ -624,16 +693,22 @@
         const root2 = li.closest('.tab-root').parentElement;
         root2.innerHTML = '';
         const wrap = S.el('<div class="tab-root"></div>');
+        wrap.appendChild(S.loading('Loading session…'));
         root2.appendChild(wrap);
         try {
           const sim = await S.api(camp() + 'simulation');
+          wrap.innerHTML = '';
           await sessionDetail(wrap, s.session_id, sim);
         } catch (err) {
           // the detail view renders through two awaited fetches AFTER the
           // list is cleared — without this guard a dead server (or a
           // missing simulation/state.yaml) left a blank tab with only a
-          // console error. The standard error panel, like every tab
-          // renders (ticket 30 / P2-7).
+          // console error. The standard error panel + Back button render
+          // instead (tickets 30 / 86).
+          wrap.innerHTML = '';
+          const back = S.el('<button type="button" class="btn ssn-back">&larr; All sessions</button>');
+          back.addEventListener('click', () => S.showTab('sessions'));
+          wrap.appendChild(back);
           wrap.appendChild(S.errorPanel(err));
         }
       });

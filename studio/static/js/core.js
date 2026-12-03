@@ -352,21 +352,21 @@
   let queueStripTimer = null;
   function renderQueueStrip(snap) {
     const old = document.querySelector('.queue-strip');
-    const busy = snap && ((snap.running && snap.running.id) ||
-                          (snap.queued && snap.queued.length));
-    if (!busy) { if (old) old.remove(); return; }
-    const parts = [];
-    if (snap.running) {
-      parts.push('<strong>Running:</strong> ' + esc(snap.running.kind));
-      const est = snap.running_estimate;
-      if (est) parts.push(' <span class="muted">(' + esc(etaText(est)) + ')</span>');
+    const activeQueued = (snap && Array.isArray(snap.queued))
+      ? snap.queued.filter((j) => j && (!j.status || j.status === 'queued'))
+      : [];
+    const hasRunning = !!(snap && snap.running && snap.running.id);
+    if (!hasRunning && !activeQueued.length) {
+      if (old) old.remove();
+      return;
     }
-    (snap.queued || []).forEach((j) => {
-      // a cancelled-while-queued job stays in the queue's pending list
-      // until its turn would come — the API marks it status "cancelled"
-      // (with no position); rendering it as "Queued (position ?)" was a
-      // lie the toast had already corrected (ticket 39a)
-      if (j && j.status && j.status !== 'queued') return;
+    const parts = [];
+    if (hasRunning) {
+      const est = snap.running_estimate;
+      parts.push('<strong>Running:</strong> ' + esc(snap.running.kind) +
+        (est ? ' <span class="muted">(' + esc(etaText(est)) + ')</span>' : ''));
+    }
+    activeQueued.forEach((j) => {
       const pos = (j.position != null) ? j.position : '?';
       parts.push('<strong>Queued:</strong> ' + esc(j.kind) +
         ' <span class="muted">(position ' + esc(String(pos)) + ')</span>');
@@ -590,20 +590,48 @@
   /* ---------- markdown (escape FIRST, then a minimal subset) ---------- */
 
   function mdInline(s) {
-    // s is already HTML-escaped by md()
-    return s
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
+    // s is already HTML-escaped by md(). Protect `code` spans first so
+    // *stars* or [[links]] inside inline code are never styled (ticket 86).
+    const codes = [];
+    const masked = s.replace(/`([^`]+)`/g, (_, inner) => {
+      const idx = codes.length;
+      codes.push('<code>' + inner + '</code>');
+      return '\u0000CODE' + idx + '\u0000';
+    });
+    return masked
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
       .replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
       // vault wiki-links render as their display text here (the real links
       // live in Obsidian; chronicles are linkified on write, vault §3)
       .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
-      .replace(/\[\[([^\]]+)\]\]/g, '$1');
+      .replace(/\[\[([^\]]+)\]\]/g, '$1')
+      .replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)]);
   }
 
   function mdRowCells(line) {
-    return line.trim().replace(/^\|/, '').replace(/\|$/, '')
-      .split('|').map((c) => c.trim());
+    // Split pipe cells without breaking [[Target|Display]] wiki-links (ticket 86).
+    const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+    const cells = [];
+    let cur = '';
+    let inWiki = false;
+    for (let i = 0; i < trimmed.length; i++) {
+      if (!inWiki && trimmed[i] === '[' && trimmed[i + 1] === '[') {
+        inWiki = true;
+        cur += '[[';
+        i += 1;
+      } else if (inWiki && trimmed[i] === ']' && trimmed[i + 1] === ']') {
+        inWiki = false;
+        cur += ']]';
+        i += 1;
+      } else if (!inWiki && trimmed[i] === '|') {
+        cells.push(cur.trim());
+        cur = '';
+      } else {
+        cur += trimmed[i];
+      }
+    }
+    cells.push(cur.trim());
+    return cells;
   }
   const mdIsTableRow = (line) => /^\s*\|.*\|\s*$/.test(line);
   const mdIsSepRow = (cells) =>
@@ -638,7 +666,7 @@
           rows.push(mdRowCells(lines[j]));
           j += 1;
         }
-        let html = '<table class="md-table"><thead><tr>' +
+        let html = '<div class="table-scroll"><table class="md-table"><thead><tr>' +
           head.map((c) => '<th>' + mdInline(c) + '</th>').join('') +
           '</tr></thead><tbody>';
         rows.forEach((r) => {
@@ -646,7 +674,7 @@
           for (let k = 0; k < head.length; k++) html += '<td>' + mdInline(r[k] || '') + '</td>';
           html += '</tr>';
         });
-        html += '</tbody></table>';
+        html += '</tbody></table></div>';
         out.push(html);
         i = j;
         continue;
@@ -680,6 +708,34 @@
   // credits header; accepts/discards/staging pass their own — "This
   // costs real credits" on an accept was a false claim (the meter never
   // moves) (ticket 39d).
+  function trapModalFocus(overlay, onEscape) {
+    const prevFocus = document.activeElement;
+    overlay.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        if (onEscape) onEscape();
+        return;
+      }
+      if (ev.key === 'Tab') {
+        const focusables = Array.from(
+          overlay.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')
+        ).filter((el) => !el.disabled);
+        if (!focusables.length) return;
+        const idx = focusables.indexOf(document.activeElement);
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        const next = ev.shiftKey
+          ? focusables[(idx <= 0 ? focusables.length : idx) - 1]
+          : focusables[(idx + 1) % focusables.length];
+        if (next && typeof next.focus === 'function') next.focus();
+      }
+    });
+    return function restoreFocus() {
+      if (prevFocus && typeof prevFocus.focus === 'function' && prevFocus.isConnected) {
+        try { prevFocus.focus(); } catch (_) {}
+      }
+    };
+  }
+
   function confirmRun(message, title) {
     return new Promise((resolve) => {
       const root = document.getElementById('modal-root');
@@ -696,28 +752,15 @@
           '</div>' +
         '</div>'
       );
-      const done = (answer) => { overlay.remove(); resolve(answer); };
+      let restoreFocus = () => {};
+      const done = (answer) => { overlay.remove(); restoreFocus(); resolve(answer); };
       overlay.addEventListener('click', (ev) => {
         const act = ev.target && ev.target.getAttribute ? ev.target.getAttribute('data-act') : null;
         if (act === 'confirm') done(true);
         else if (act === 'cancel') done(false);
         else if (ev.target === overlay) done(false);
       });
-      overlay.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Escape') done(false);
-        if (ev.key === 'Tab') {
-          // minimal focus trap (modal: Tab must not reach the page behind)
-          const focusables = Array.from(
-            overlay.querySelectorAll('button')).filter((b) => !b.disabled);
-          if (!focusables.length) return;
-          const idx = focusables.indexOf(document.activeElement);
-          ev.preventDefault();
-          const next = ev.shiftKey
-            ? focusables[(idx - 1 + focusables.length) % focusables.length]
-            : focusables[(idx + 1) % focusables.length];
-          next.focus();
-        }
-      });
+      restoreFocus = trapModalFocus(overlay, () => done(false));
       root.appendChild(overlay);
       const btn = overlay.querySelector('[data-act="confirm"]');
       if (btn) btn.focus();
@@ -745,8 +788,15 @@
   }
 
   function fileUrl(rel) {
-    return '/campaign-file/' + encodeURIComponent(Studio.state.campaign || '') + '/' +
-      String(rel || '').replace(/^\/+/, '');
+    const clean = String(rel || '').replace(/^\/+/, '');
+    const encoded = clean ? clean.split('/').map(encodeURIComponent).join('/') : '';
+    return '/campaign-file/' + encodeURIComponent(Studio.state.campaign || '') + '/' + encoded;
+  }
+
+  function cssEsc(value) {
+    const s = String(value == null ? '' : value);
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(s);
+    return s.replace(/["\\]/g, '\\$&');
   }
 
   /* ---------- campaign search (header) ---------- */
@@ -942,14 +992,13 @@
         '</div>' +
       '</div>'
     );
-    const done = () => overlay.remove();
+    let restoreFocus = () => {};
+    const done = () => { overlay.remove(); restoreFocus(); };
     overlay.addEventListener('click', (ev) => {
       const act = ev.target && ev.target.getAttribute ? ev.target.getAttribute('data-act') : null;
       if (act === 'close' || ev.target === overlay) done();
     });
-    overlay.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') done();
-    });
+    restoreFocus = trapModalFocus(overlay, done);
     root.appendChild(overlay);
     overlay.querySelector('[data-act="close"]').focus();
   }
@@ -1018,12 +1067,14 @@
     Studio.state.activeTab = name;
     try { localStorage.setItem('campaign-studio.tab', name); } catch (_) {} // survives reloads
     document.querySelectorAll('.tab').forEach((btn) => {
-      btn.classList.toggle('active', btn.getAttribute('data-tab') === name);
+      const active = btn.getAttribute('data-tab') === name;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
     });
     document.querySelectorAll('.tab-section').forEach((sec) => {
       sec.classList.toggle('active', sec.getAttribute('data-tab') === name);
     });
-    const section = document.querySelector('.tab-section[data-tab="' + name + '"]');
+    const section = document.querySelector('.tab-section[data-tab="' + cssEsc(name) + '"]');
     if (!section) return;
     section.innerHTML = '';
     const render = Studio.tabs[name];
@@ -1111,11 +1162,13 @@
         '</form>' +
       '</div>'
     );
-    const done = () => overlay.remove();
+    let restoreFocus = () => {};
+    const done = () => { overlay.remove(); restoreFocus(); };
     overlay.addEventListener('click', (ev) => {
       const act = ev.target && ev.target.getAttribute ? ev.target.getAttribute('data-act') : null;
       if (act === 'cancel' || ev.target === overlay) done();
     });
+    restoreFocus = trapModalFocus(overlay, done);
     const createBtn = overlay.querySelector('[data-act="create"]');
     overlay.querySelector('form').addEventListener('submit', (ev) => {
       ev.preventDefault();
@@ -1164,7 +1217,9 @@
     if (newBtn) {
       newBtn.addEventListener('click', () => {
         newCampaignModal((created) => {
-          refreshCampaigns(created.name).then(() => showTab(Studio.state.activeTab));
+          refreshCampaigns(created.name).then((ok) => {
+            if (ok) showTab(Studio.state.activeTab);
+          });
         });
       });
     }
@@ -1186,7 +1241,10 @@
       });
     }
     document.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') closeSearch();
+      if (ev.key === 'Escape') {
+        if (document.querySelector('.modal-overlay')) return;
+        closeSearch();
+      }
     });
 
     let remembered = null;
@@ -1196,7 +1254,7 @@
     try {
       const rememberedTab = localStorage.getItem('campaign-studio.tab');
       if (rememberedTab &&
-          document.querySelector('.tab[data-tab="' + rememberedTab + '"]')) {
+          document.querySelector('.tab[data-tab="' + cssEsc(rememberedTab) + '"]')) {
         Studio.state.activeTab = rememberedTab;
       }
     } catch (_) {}

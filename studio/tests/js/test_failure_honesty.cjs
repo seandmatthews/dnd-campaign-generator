@@ -23,7 +23,7 @@ const assert = require('assert');
 const { setTimeout: rawSetTimeout } = require('timers');
 const { boot, newPage, installFetch, flush } = require('./minidom.cjs');
 
-const { S } = boot(['sim', 'sessions', 'knowledge', 'maps']);
+const { S } = boot(['sim', 'sessions', 'knowledge', 'maps', 'places', 'review']);
 S.state.campaign = 'testvale';
 
 // pollJob reads the bare global StudioLogTail; the UMD wrapper only sets
@@ -32,7 +32,7 @@ global.StudioLogTail = require('../../static/js/logtail.js');
 // the maps tab builds images through new Image() — node has none
 global.Image = class Image { constructor() { this.alt = ''; } };
 
-const TOTAL = 10; // keep in sync with the ok() calls below
+const TOTAL = 13; // keep in sync with the ok() calls below
 let failed = 0;
 let settled = 0;
 function ok(name, fn) {
@@ -474,6 +474,111 @@ async function main() {
       'suggest-options goes through the spend confirmation');
     assert.ok(/timeoutMs: 120000/.test(maps),
       'suggest-options caps its wait');
+    return null;
+  });
+
+  /* ----- 11-13: Ticket 86 honesty pins (404 empty state, places retry/errors, gitless toast) ----- */
+
+  await ok('knowledge.js treats 404 /simulation as empty state (not error alert) and fetches /disclosure once', async () => {
+    global.document = newPage();
+    S.state.activeTab = 'knowledge';
+    let discGets = 0;
+    installFetch([
+      { method: 'GET', match: (u) => /\/simulation$/.test(u),
+        reply: () => ({ __status: 404, error: 'no simulation yet' }) },
+      { method: 'GET', match: (u) => /\/knowledge$/.test(u),
+        reply: () => ({ facts: [] }) },
+      { method: 'GET', match: (u) => /\/disclosure$/.test(u),
+        reply: () => { discGets += 1; return { revealed: [] }; } },
+      { method: 'GET', match: (u) => /\/briefing/.test(u),
+        reply: () => ({ total: 0, shown: 0, omitted: 0, items: [] }) }
+    ]);
+    const sec = document.querySelector('.tab-section[data-tab="knowledge"]');
+    await S.tabs.knowledge(sec);
+    await flush(6);
+    const vis = sec.querySelector('.fact-vis');
+    assert.strictEqual(vis.querySelector('[role="alert"]'), null,
+      '404 /simulation must not show a role="alert" error');
+    assert.ok(/No factions/.test(vis.textContent),
+      '404 /simulation shows fresh-campaign empty-state guidance');
+    assert.strictEqual(discGets, 1,
+      '/disclosure fetched once per knowledge tab render, not twice');
+    return null;
+  });
+
+  await ok('places.js preserves Link retry button on failure and surfaces section_errors on detail', async () => {
+    global.document = newPage();
+    S.state.activeTab = 'places';
+    installFetch([
+      { method: 'GET', match: (u) => /\/places$/.test(u),
+        reply: () => ({
+          places: [{ id: 'p-docks', name: 'The Docks', explicit: false, conflict: false, lore_file: 'lore/entities/docks.md', maps: 0 }],
+          suggested: [], conflicts: [], findings: []
+        }) },
+      { method: 'POST', match: (u) => /\/places\/p-docks\/link$/.test(u),
+        reply: () => ({ __status: 500, error: 'lock busy' }) },
+      { method: 'GET', match: (u) => /\/places\/p-docks$/.test(u),
+        reply: () => ({
+          place: { id: 'p-docks', name: 'The Docks', explicit: true, lore: { body: '**Harbor** district' } },
+          maps: [], factions: [], entities: [], projects: [], events: [],
+          counts: { events: { total: 0, more: false }, mentions: { total: 0, more: false } },
+          knowledge: [], pending: [], forecasts: [], mentions: [], findings: [],
+          section_errors: { knowledge: 'corrupt knowledge.yaml' }
+        }) }
+    ]);
+    let sec = document.querySelector('.tab-section[data-tab="places"]');
+    if (!sec) {
+      sec = S.el('<section class="tab-section" data-tab="places"></section>');
+      document.body.appendChild(sec);
+    }
+    await S.tabs.places(sec);
+    await flush(6);
+
+    const linkBtn = sec.querySelector('.place-link');
+    assert.ok(linkBtn, 'Link button exists');
+    linkBtn.click();
+    await flush(4);
+    assert.ok(sec.querySelector('.place-link'),
+      'failed Link must NOT destroy its own retry button');
+    assert.strictEqual(sec.querySelector('.place-link').disabled, false,
+      'Link button re-enabled for retry');
+    assert.ok(sec.querySelector('.place-link-err .error-panel'),
+      'error rendered beside the button');
+
+    // Open place detail and check section_errors + markdown lore body
+    S.openPlace('p-docks');
+    await flush(6);
+    assert.ok(sec.querySelector('.place-section-errors .error-panel'),
+      'section_errors surfaced visibly in place detail');
+    assert.ok(sec.textContent.indexOf('corrupt knowledge.yaml') !== -1);
+    assert.ok(sec.querySelector('.place-lore strong'),
+      'lore body rendered via S.md()');
+    return null;
+  });
+
+  await ok('gitless unavailable snapshots in review.js never toast "Retry snapshot"', async () => {
+    global.document = newPage();
+    S.state.activeTab = 'review';
+    installFetch([
+      { method: 'GET', match: (u) => /\/review$/.test(u),
+        reply: () => ({
+          items: [{ id: 'e1', kind: 'timeline', file: 'pending.md', title: 'Entry', body: 'hi', findings: [] }],
+          files: [{ file: 'pending.md', revision: 'r1' }],
+          notes: []
+        }) },
+      { method: 'GET', match: (u) => /\/campaign\/testvale$/.test(u),
+        reply: () => ({ name: 'testvale', publication: { transactions: [] } }) },
+      { method: 'POST', match: (u) => /\/review\/approve$/.test(u),
+        reply: () => ({ approved: 1, snapshot: { state: 'unavailable', commit: null } }) }
+    ]);
+    const sec = document.querySelector('.tab-section[data-tab="review"]');
+    await S.tabs.review(sec);
+    await flush(6);
+    sec.querySelector('.review-approve').click();
+    await flush(6);
+    const said = toasts();
+    assert.ok(!said.some((t) => /Retry snapshot/i.test(t)),
+      'unavailable snapshot must not tell DM to click suppressed Retry snapshot: ' + JSON.stringify(said));
     return null;
   });
 

@@ -232,8 +232,132 @@ ok('empty and degenerate inputs behave', () => {
   assert.strictEqual(blank.suggestions[0].selected, false);
 });
 
-if (failed) {
-  console.error(`${failed} sessions-staging test(s) failed`);
-  process.exit(1);
+async function domTests() {
+  // Reload core + sessions into a live minidom environment for Ticket 86 DOM pins
+  const jsDir = path.join(__dirname, '..', '..', 'static', 'js');
+  for (const f of ['esc.js', 'logtail.js', 'core.js', 'sessions.js']) {
+    delete require.cache[require.resolve(path.join(jsDir, f))];
+  }
+  const { boot, newPage, installFetch, flush } = require('./minidom.cjs');
+  global.StudioLogTail = require(path.join(jsDir, 'logtail.js'));
+  const { S: DS } = boot(['sessions']);
+  DS.state.campaign = 'ashfall';
+  DS.state.activeTab = 'sessions';
+
+  async function okAsync(name, fn) {
+    try { await fn(); console.log(`  ${name}: OK`); }
+    catch (e) { failed += 1; console.log(`  ${name}: FAIL ${e.message}`); }
+  }
+
+  await okAsync('party_disclosure card renders a working fact picker and persists selection (ticket 86)', async () => {
+    global.document = newPage();
+    const SESSION = { session_id: 's1', title: 'Dockside', event_week: 2, revision: 1, drafts: [{ draft_id: 'd1' }], decisions: [] };
+    const savedBodies = [];
+    const log = installFetch([
+      { method: 'GET', match: (u) => /\/sessions$/.test(u), reply: () => ({ sessions: [SESSION] }) },
+      { method: 'GET', match: (u) => /\/simulation$/.test(u), reply: () => ({ factions: [] }) },
+      { method: 'GET', match: (u) => /\/knowledge$/.test(u),
+        reply: () => ({ facts: [
+          { id: 'f-10', text: 'The mayor took a bribe', status: 'active' },
+          { id: 'f-old', text: 'Superseded fact', status: 'superseded' }
+        ] }) },
+      { method: 'GET', match: (u) => /\/sessions\/s1$/.test(u),
+        reply: () => ({
+          session: SESSION,
+          notes: [{ text: 'They found the ledger.' }],
+          drafts: [{
+            draft_id: 'd1', revision: 1, extraction_findings: [],
+            suggestions: [
+              { id: 'k1', kind: 'knowledge_fact', text: 'Ledger mentions Pier 4', visibility: 'public', status: 'open', selected: true },
+              { id: 'disc1', kind: 'party_disclosure', fact_id: null, fact_suggestion: null, status: 'open', selected: false }
+            ]
+          }]
+        }) },
+      { method: 'GET', match: (u) => /\/jobs$/.test(u), reply: () => ({ running: null, queued: [], last_finished: {} }) },
+      { method: 'PUT', match: (u) => /\/drafts\/d1$/.test(u),
+        reply: (entry) => {
+          const parsed = (entry && entry.body) || {};
+          savedBodies.push(parsed);
+          return { draft_id: 'd1', revision: (parsed.expected_revision || 1) + 1, suggestions: parsed.suggestions || [] };
+        } },
+      { method: 'POST', match: (u) => /\/prepare$/.test(u),
+        reply: () => ({ __status: 409, error: 'proposal already awaiting review' }) }
+    ]);
+
+    const sec = document.querySelector('.tab-section[data-tab="sessions"]');
+    await DS.tabs.sessions(sec);
+    await flush();
+    sec.querySelector('.ssn-open').click();
+    await flush(6);
+
+    const picker = sec.querySelector('.ssn-disc-target');
+    assert.ok(picker, 'party_disclosure renders a .ssn-disc-target <select>');
+    const optVals = Array.from(picker.querySelectorAll('option')).map((o) => o.getAttribute('value'));
+    assert.ok(optVals.indexOf('fact:f-10') !== -1, 'active campaign fact listed in picker');
+    assert.ok(optVals.indexOf('fact:f-old') === -1, 'superseded fact excluded from picker');
+    assert.ok(optVals.indexOf('sug:k1') !== -1, 'draft knowledge_fact suggestion listed in picker');
+
+    // Pick existing fact and click Prepare — /prepare 409s, then click Prepare again:
+    // the second PUT MUST send expected_revision: 2 (synced from first saveDraft response)!
+    picker.value = 'fact:f-10';
+    sec.querySelectorAll('.ssn-check')[1].checked = true;
+    sec.querySelector('.ssn-prepare').click();
+    await flush(6);
+    const puts1 = log.filter((e) => e.method === 'PUT');
+    assert.strictEqual(puts1.length, 1);
+    assert.strictEqual(puts1[0].body.expected_revision, 1);
+    assert.strictEqual(puts1[0].body.suggestions[1].fact_id, 'f-10');
+    assert.strictEqual(puts1[0].body.suggestions[1].fact_suggestion, null);
+
+    // Retry prepare after awaiting-review 409 — local revision must now be 2!
+    sec.querySelector('.ssn-prepare').click();
+    await flush(6);
+    const puts2 = log.filter((e) => e.method === 'PUT');
+    assert.strictEqual(puts2.length, 2);
+    assert.strictEqual(puts2[1].body.expected_revision, 2,
+      'local draft.revision synced after saveDraft() even when /prepare 409ed');
+  });
+
+  await okAsync('extract routes through runJob (shows queue banner + Cancel button and handles cancel cleanly)', async () => {
+    global.document = newPage();
+    const SESSION = { session_id: 's2', title: 'Dockside 2', event_week: 2, revision: 1, drafts: [], decisions: [] };
+    installFetch([
+      { method: 'GET', match: (u) => /\/sessions$/.test(u), reply: () => ({ sessions: [SESSION] }) },
+      { method: 'GET', match: (u) => /\/simulation$/.test(u), reply: () => ({ factions: [] }) },
+      { method: 'GET', match: (u) => /\/knowledge$/.test(u), reply: () => ({ facts: [] }) },
+      { method: 'GET', match: (u) => /\/sessions\/s2$/.test(u),
+        reply: () => ({ session: SESSION, notes: [{ text: 'Fire at pier 2.' }], drafts: [] }) },
+      { method: 'GET', match: (u) => /\/jobs$/.test(u), reply: () => ({ running: null, queued: [], last_finished: {} }) },
+      { method: 'POST', match: (u) => /\/sessions\/s2\/extract$/.test(u),
+        reply: () => ({ job_id: 'je1', queued: true }) },
+      { method: 'GET', match: (u) => /\/api\/jobs\/je1$/.test(u),
+        reply: () => ({ id: 'je1', status: 'cancelled', log_tail: [], result: null }) },
+    ]);
+    const sec = document.querySelector('.tab-section[data-tab="sessions"]');
+    await DS.tabs.sessions(sec);
+    await flush();
+    sec.querySelector('.ssn-open').click();
+    await flush(6);
+
+    sec.querySelector('.ssn-extract').click();
+    await flush(3);
+    const okBtn = document.querySelector('.modal-overlay [data-act="confirm"]');
+    okBtn.closest('.modal-overlay').fire('click', { target: okBtn });
+    await flush(10);
+
+    assert.strictEqual(sec.querySelectorAll('.ssn-extract-failure .error-panel').length, 0,
+      'cancelled extract via runJob must not record a red failure error');
+    assert.ok(Array.from(document.querySelectorAll('#toasts .toast-info'))
+      .some((t) => /cancelled/i.test(t.textContent)),
+      'runJob shows quiet info toast on cancelled extract');
+  });
+
+  if (failed) {
+    console.error(`${failed} sessions-staging test(s) failed`);
+    process.exit(1);
+  }
+  console.log('all sessions-staging tests passed');
+  process.exit(0);
 }
-console.log('all sessions-staging tests passed');
+
+domTests();

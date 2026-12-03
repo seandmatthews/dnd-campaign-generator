@@ -984,9 +984,8 @@
             '/simulation/proposal/' + encodeURIComponent(p.proposal_id) + '/accept',
             { method: 'POST' });
           S.toast(S.proposalAcceptMsg(p, r), 'ok');
-          if (r.snapshot && (r.snapshot.state === 'failed' ||
-              r.snapshot.state === 'unavailable')) {
-            S.toast('Published, but the history snapshot ' + r.snapshot.state +
+          if (r.snapshot && r.snapshot.state === 'failed') {
+            S.toast('Published, but the history snapshot failed' +
               ' — use the Retry snapshot button above.', 'error');
           }
           if (r.draft_update === 'failed') {
@@ -1029,16 +1028,50 @@
         }
       });
     }).catch((err) => {
-      // never silent: a removed panel reads as "no proposal", which is a lie
+      // never silent: a removed panel reads as "no proposal", which is a lie.
+      // When the bundle is damaged (e.g. 422), still offer Discard so the
+      // pending slot does not deadlock every future staging call (ticket 86).
+      const propId = (typeof pid === 'string') ? pid : (pid && pid.proposal_id);
+      const errCamp = S.state.campaign;
       panel.innerHTML =
         '<h3 class="panel-title">The proposed week could not be loaded</h3>';
       panel.appendChild(S.errorPanel(err));
+      if (propId) {
+        const actions = S.el(
+          '<div class="inline-form proposal-actions">' +
+            '<button type="button" class="btn btn-danger prop-discard">Discard damaged proposal</button>' +
+          '</div>');
+        const errBox = S.el('<div class="proposal-error"></div>');
+        const discardBtn = actions.querySelector('.prop-discard');
+        discardBtn.addEventListener('click', async () => {
+          if (discardBtn.disabled) return;
+          discardBtn.disabled = true;
+          const ok = await S.confirmRun(
+            'Discard damaged proposal ' + propId + '? Nothing was ever written to the campaign.',
+            'Nothing was ever written'
+          );
+          if (!ok) { discardBtn.disabled = false; return; }
+          errBox.innerHTML = '';
+          try {
+            await S.api(S.campUrl('/simulation/proposal/' +
+              encodeURIComponent(propId) + '/discard', errCamp), { method: 'POST' });
+            S.toast('Damaged proposal discarded — the campaign never changed.', 'ok');
+            S.rerenderIfCurrent('sim', errCamp);
+          } catch (dErr) {
+            errBox.innerHTML = '';
+            errBox.appendChild(S.errorPanel(dErr));
+            discardBtn.disabled = false;
+          }
+        });
+        panel.appendChild(actions);
+        panel.appendChild(errBox);
+      }
     });
   }
 
   /* ----- forecast panel (propose-and-discard: never canon) ----- */
 
-  function forecastPanel(root) {
+  function forecastPanel(root, fid) {
     const panel = S.el(
       '<section class="panel forecast-panel">' +
         '<h3 class="panel-title">Loading the forecast…</h3>' +
@@ -1099,9 +1132,41 @@
         }
       });
     }).catch((err) => {
+      const fcId = (typeof fid === 'string') ? fid : (fid && fid.forecast_id);
+      const errCamp = S.state.campaign;
       panel.innerHTML =
         '<h3 class="panel-title">The forecast could not be loaded</h3>';
       panel.appendChild(S.errorPanel(err));
+      if (fcId) {
+        const actions = S.el(
+          '<div class="inline-form forecast-actions">' +
+            '<button type="button" class="btn btn-danger forecast-discard">Discard damaged forecast</button>' +
+          '</div>');
+        const errBox = S.el('<div class="forecast-error"></div>');
+        const discardBtn = actions.querySelector('.forecast-discard');
+        discardBtn.addEventListener('click', async () => {
+          if (discardBtn.disabled) return;
+          discardBtn.disabled = true;
+          const ok = await S.confirmRun(
+            'Discard damaged forecast ' + fcId + '? It was never canon.',
+            'Nothing was ever written'
+          );
+          if (!ok) { discardBtn.disabled = false; return; }
+          errBox.innerHTML = '';
+          try {
+            await S.api(S.campUrl('/simulation/forecast/' +
+              encodeURIComponent(fcId) + '/discard', errCamp), { method: 'POST' });
+            S.toast('Damaged forecast discarded — the campaign never changed.', 'ok');
+            S.rerenderIfCurrent('sim', errCamp);
+          } catch (dErr) {
+            errBox.innerHTML = '';
+            errBox.appendChild(S.errorPanel(dErr));
+            discardBtn.disabled = false;
+          }
+        });
+        panel.appendChild(actions);
+        panel.appendChild(errBox);
+      }
     });
   }
 
@@ -1576,7 +1641,7 @@
         (project.completion_text
           ? '<p class="muted project-completion"><strong>On completion:</strong> ' +
             S.esc(String(project.completion_text)) + '</p>' : '') +
-        (blocked ? '<div class="success-panel" style="border-color: #b23">' +
+        (blocked ? '<div class="warning-panel" role="alert">' +
           '<strong>Completion blocked:</strong> ' + S.esc(String(blocked)) + '</div>' : '') +
         '<details class="project-history"><summary>History &amp; movement</summary>' +
           '<div class="project-history-body"><p class="muted">Loading…</p></div>' +
@@ -1887,8 +1952,15 @@
     const host = panel.querySelector('.projects-by-owner');
     const formHost = panel.querySelector('.project-form-host');
     const errBox = panel.querySelector('.projects-error');
-    panel.querySelector('.project-new').addEventListener('click', () =>
-      projectFormPanel(formHost, factions, errBox, null));
+    const newProjBtn = panel.querySelector('.project-new');
+    if (!factions.length) {
+      newProjBtn.disabled = true;
+      newProjBtn.title = 'Add at least one faction first';
+    }
+    newProjBtn.addEventListener('click', () => {
+      if (newProjBtn.disabled) return;
+      projectFormPanel(formHost, factions, errBox, null);
+    });
     const camp = S.state.campaign;
     S.api('/api/campaign/' + encodeURIComponent(camp) + '/simulation/projects').then((rep) => {
       if (S.state.campaign !== camp) return;
@@ -2015,7 +2087,7 @@
     /* an active forecast reads as "where this is heading": right below the
        proposal (it can coexist with one — it is never canon) */
     if (sim && sim.active_forecast) {
-      forecastPanel(root);
+      forecastPanel(root, sim.active_forecast);
     }
 
     const nextWeek = (week != null && !Number.isNaN(Number(week))) ? Number(week) + 1 : '?';

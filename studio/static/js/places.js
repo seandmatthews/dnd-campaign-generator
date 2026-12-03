@@ -72,10 +72,12 @@
       const side = row.querySelector('.place-row-side');
       if (!p.explicit && !p.conflict && p.lore_file) {
         const btn = S.el('<button type="button" class="btn place-link">Link place records</button>');
+        const errSlot = S.el('<div class="place-link-err"></div>');
         btn.addEventListener('click', async () => {
           if (btn.disabled) return;
           const camp = S.state.campaign;
           btn.disabled = true;
+          errSlot.innerHTML = '';
           try {
             const res = await S.api('/api/campaign/' + encodeURIComponent(camp) +
               '/places/' + encodeURIComponent(p.id) + '/link',
@@ -85,13 +87,14 @@
             S.rerenderIfCurrent('places', camp);
           } catch (err) {
             if (S.state.campaign === camp) {
-              side.textContent = '';
-              side.appendChild(S.errorPanel(err));
+              errSlot.innerHTML = '';
+              errSlot.appendChild(S.errorPanel(err));
             }
             btn.disabled = false;
           }
         });
         side.appendChild(btn);
+        side.appendChild(errSlot);
       }
       table.appendChild(row);
     }
@@ -119,6 +122,7 @@
             S.rerenderIfCurrent('places', camp);
           } catch (err) {
             if (S.state.campaign === camp) {
+              row.querySelectorAll('.error-panel').forEach((n) => n.remove());
               row.appendChild(S.errorPanel(err));
             }
             btn.disabled = false;
@@ -205,8 +209,21 @@
 
     if (p.lore && p.lore.body) {
       const lore = S.el('<div class="panel-inner place-lore"></div>');
-      lore.appendChild(S.el('<p>' + S.esc(p.lore.body) + '</p>'));
+      lore.innerHTML = S.md(p.lore.body);
       panel.appendChild(lore);
+    }
+
+    if (v.section_errors && typeof v.section_errors === 'object') {
+      const entries = Object.entries(v.section_errors).filter(([, msg]) => msg);
+      if (entries.length) {
+        const errSec = S.el('<section class="panel-inner place-section-errors">' +
+          '<h4 class="error-text">Section read errors</h4></section>');
+        for (const [secName, msg] of entries) {
+          errSec.appendChild(S.errorPanel(
+            { error: String(secName) + ': ' + String(msg) }));
+        }
+        panel.appendChild(errSec);
+      }
     }
 
     const mapsSec = sectionList('Maps', v.maps.map((m) =>
@@ -225,21 +242,27 @@
         if (m.preferred) opt.selected = true;
         select.appendChild(opt);
       }
+      let lastPreferred = select.value;
       select.addEventListener('change', async () => {
         const camp = S.state.campaign;
+        const chosen = select.value;
         try {
           await S.api('/api/campaign/' + encodeURIComponent(camp) +
             '/places/' + encodeURIComponent(p.id), {
             method: 'PATCH',
             // '' means "clear" on the server (null reads as "field
             // omitted" and patches nothing)
-            body: { preferred_map: select.value || '' }
+            body: { preferred_map: chosen || '' }
           });
+          lastPreferred = chosen;
           S.toast('Preferred map saved.', 'ok');
           if (S.state.campaign === camp && S.state.activeTab === 'places') {
             S.openPlace(p.id);
           }
-        } catch (err) { S.toast((err && err.error) || 'Save failed.', 'error'); }
+        } catch (err) {
+          select.value = lastPreferred;
+          S.toast((err && err.error) || 'Save failed.', 'error');
+        }
       });
       mapsSec.appendChild(sel);
     }
@@ -285,19 +308,26 @@
           for (const ev of full.events) {
             evSec.appendChild(S.el('<p class="place-event">' + eventLine(ev) + '</p>'));
           }
+          if (full.more || (full.total != null && full.events.length < full.total)) {
+            evSec.appendChild(S.el('<p class="muted place-truncated">Showing ' +
+              S.esc(String(full.events.length)) + ' of ' + S.esc(String(full.total || full.events.length)) +
+              ' events (newest first).</p>'));
+          }
           more.remove();
-        } catch (err) { S.toast(err.error || 'Load failed.', 'error'); more.disabled = false; }
+        } catch (err) { S.toast((err && err.error) || 'Load failed.', 'error'); more.disabled = false; }
       });
       evSec.appendChild(more);
     }
     panel.appendChild(evSec);
 
     panel.appendChild(sectionList('Facts', v.knowledge.map((f) => {
+      const visCls = f.visibility === 'public' ? 'pill-vis-public'
+        : (Array.isArray(f.visibility) ? 'pill-vis-factions' : 'pill-vis-dm');
       let tag = f.visibility === 'public' ? 'public in-world' :
         (Array.isArray(f.visibility) ? 'visible to: ' + f.visibility.join(', ')
           : 'PRIVATE (DM only)');
       if (f.disclosed) tag += ' — DISCLOSED to party';
-      return S.esc(f.text) + ' ' + pill('pill-vis-dm', tag);
+      return S.esc(f.text) + ' ' + pill(visCls, tag);
     }), 'No facts about this place yet.'));
 
     if (v.pending.length) {
@@ -316,10 +346,16 @@
         'or active forecasts touch this place.</p>'));
     }
 
-    panel.appendChild(sectionList('Mentions', v.mentions.map((m) =>
+    const mentionsSec = sectionList('Mentions', v.mentions.map((m) =>
       '<code>' + S.esc(m.source.file) + ':' + S.esc(m.source.line) + '</code> — ' +
       S.esc(m.excerpt || m.source_name || '')),
-      'No wiki-links point at this place\'s page yet.'));
+      'No wiki-links point at this place\'s page yet.');
+    if (v.counts && v.counts.mentions && v.counts.mentions.more) {
+      mentionsSec.appendChild(S.el('<p class="muted place-truncated">Showing ' +
+        S.esc(String(v.mentions.length)) + ' of ' +
+        S.esc(String(v.counts.mentions.total)) + ' mentions.</p>'));
+    }
+    panel.appendChild(mentionsSec);
 
     if (v.findings.length) {
       const fin = S.el('<details class="panel-inner place-findings" open><summary>Findings (' +

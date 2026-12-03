@@ -150,18 +150,27 @@
 
   /* Two-step confirm for the destructive revoke button (same pattern as
      review.js's delete: first click arms, second within 4 s fires). */
+  function disarm(btn) {
+    if (btn._armTimer) { clearTimeout(btn._armTimer); btn._armTimer = null; }
+    delete btn.dataset.armed;
+    if (btn.dataset.label != null) btn.textContent = btn.dataset.label;
+    btn.classList.remove('btn-armed');
+  }
+
   function armed(btn) {
-    if (btn.dataset.armed) return true;
+    if (btn.dataset.armed) {
+      disarm(btn);
+      return true;
+    }
     btn.dataset.armed = '1';
     btn.dataset.label = btn.textContent;
     btn.textContent = 'Really revoke?';
     btn.classList.add('btn-armed');
     btn.setAttribute('aria-live', 'assertive');
-    setTimeout(() => {
+    btn._armTimer = setTimeout(() => {
+      btn._armTimer = null;
       if (!btn.isConnected) return;
-      delete btn.dataset.armed;
-      btn.textContent = btn.dataset.label;
-      btn.classList.remove('btn-armed');
+      disarm(btn);
     }, 4000);
     return false;
   }
@@ -298,7 +307,7 @@
     form.insertAdjacentElement('beforebegin', note);
   }
 
-  async function factsPanel(factions, simReadError, factPrefill) {
+  async function factsPanel(factions, simReadError, factPrefill, disclosurePromise) {
     const panel = S.el(
       '<section class="panel panel-card">' +
         '<h3 class="panel-title">Approved facts</h3>' +
@@ -382,7 +391,7 @@
     try {
       [data, disclosure] = await Promise.all([
         S.api(S.campUrl('/knowledge')),
-        S.api(S.campUrl('/disclosure'))
+        disclosurePromise || S.api(S.campUrl('/disclosure'))
       ]);
     } catch (err) {
       list.innerHTML = '';
@@ -527,13 +536,26 @@
     const camp = S.state.campaign;
     renderPrepLine(readPrepStore(camp));
 
+    function briefingQuery() {
+      return '?since_week=' + encodeURIComponent(since.value || '0') +
+        (focus.value.trim() ? '&focus=' + encodeURIComponent(focus.value.trim()) : '');
+    }
+    function syncMdLink() {
+      const base = '/api/campaign/' + encodeURIComponent(camp);
+      mdLink.setAttribute('href', base + '/briefing/markdown' + briefingQuery());
+    }
+    since.addEventListener('input', syncMdLink);
+    since.addEventListener('change', syncMdLink);
+    focus.addEventListener('input', syncMdLink);
+    focus.addEventListener('change', syncMdLink);
+    syncMdLink();
+
     let loadSeq = 0;
     async function load() {
       const seq = ++loadSeq;
       body.innerHTML = '';
       body.appendChild(S.loading('Building…'));
-      const q = '?since_week=' + encodeURIComponent(since.value || '0') +
-        (focus.value.trim() ? '&focus=' + encodeURIComponent(focus.value.trim()) : '');
+      const q = briefingQuery();
       const base = '/api/campaign/' + encodeURIComponent(camp);
       mdLink.setAttribute('href', base + '/briefing/markdown' + q);
       let doc;
@@ -613,7 +635,7 @@
     return panel;
   }
 
-  async function disclosurePanel() {
+  async function disclosurePanel(disclosurePromise) {
     const panel = S.el(
       '<section class="panel panel-card">' +
         '<h3 class="panel-title">Party disclosure</h3>' +
@@ -627,7 +649,7 @@
     panel.querySelector('.disclosure-handout')
       .setAttribute('href', S.campUrl('/disclosure/handout'));
     try {
-      const doc = await S.api(S.campUrl('/disclosure'));
+      const doc = await (disclosurePromise || S.api(S.campUrl('/disclosure')));
       const revealed = (doc && Array.isArray(doc.revealed)) ? doc.revealed : [];
       body.innerHTML = '';
       if (!revealed.length) {
@@ -673,27 +695,31 @@
     const root = S.el('<div class="tab-root"></div>');
     container.appendChild(root);
 
-    // faction ids for visibility checkboxes; a missing sandbox just means
-    // the faction option is empty — facts still list and reconcile. A
-    // FAILED read is a different thing again (ticket 63): it must render
-    // as a failed read, not as the confident "no factions" diagnosis.
+    // faction ids for visibility checkboxes; a missing sandbox (404) is a
+    // normal fresh-campaign empty state, whereas a non-404 FAILED read must
+    // render as a failed read, not as "no factions" (tickets 63, 86).
     let factions = [];
     let simReadError = null;
     try {
       const sim = await S.api('/api/campaign/' + encodeURIComponent(camp) + '/simulation');
       factions = (sim && Array.isArray(sim.factions)) ? sim.factions : [];
     } catch (err) {
-      simReadError = err;
+      if (!err || err.status !== 404) simReadError = err;
     }
     if (S.state.campaign !== camp) return;
 
-    const fp = await factsPanel(factions, simReadError, factPrefill);
+    // Fetch /disclosure once and share it between factsPanel and disclosurePanel
+    const disclosurePromise = S.api('/api/campaign/' + encodeURIComponent(camp) + '/disclosure');
+    // Prevent unhandled rejection if factsPanel exits early on error
+    disclosurePromise.catch(() => {});
+
+    const fp = await factsPanel(factions, simReadError, factPrefill, disclosurePromise);
     if (S.state.campaign !== camp) return;
     root.appendChild(fp);
     const bp = await briefingPanel();
     if (S.state.campaign !== camp) return;
     root.appendChild(bp);
-    const dp = await disclosurePanel();
+    const dp = await disclosurePanel(disclosurePromise);
     if (S.state.campaign !== camp) return;
     root.appendChild(dp);
   };

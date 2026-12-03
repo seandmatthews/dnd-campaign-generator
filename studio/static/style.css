@@ -697,7 +697,43 @@ textarea.input {
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   margin: 0;
-  overflow: hidden;
+  overflow-x: auto;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.warning-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: #fdf4e3;
+  border: 1px solid #c98a2e;
+  border-left: 4px solid #b23;
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.site-result-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 12px 10px;
+}
+
+.result-link {
+  display: inline-block;
+  font-size: 13px;
+}
+
+.missing-targets,
+.name-results {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
 }
 
 .card-media { background: #e5d9bd; min-height: 60px; }
@@ -1172,15 +1208,15 @@ textarea.input {
 
 #toasts {
   position: fixed;
-  top: 16px;
+  bottom: 16px;
   right: 16px;
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   gap: 8px;
   z-index: 90;
   max-width: min(360px, calc(100vw - 32px));
-  /* the stack is a passive overlay: never let an empty corner of it eat
-     clicks meant for the header under it */
+  /* bottom-right keeps toasts clear of .search-panel's top-right close button;
+     passive overlay never eats clicks meant for controls under it */
   pointer-events: none;
 }
 
@@ -1349,6 +1385,9 @@ textarea.input:focus-visible {
   #toasts,
   #modal-root,
   .search-panel,
+  .queue-strip,
+  .setup-strip,
+  .recovery-banners,
   .noscript-note {
     display: none !important;
   }

@@ -44,6 +44,7 @@ function toastText() {
 
 async function main() {
   await ok('a blank seed refuses loudly: the form names it and a toast fires', async () => {
+    installFetch([]);
     const sec = await renderMaps();
     const seedIn = sec.querySelector('.world-seed');
     assert.ok(seedIn, 'the generate-world form rendered');

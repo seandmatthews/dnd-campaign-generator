@@ -6,20 +6,30 @@
 
   /* ----- url helpers ----- */
 
+  let cacheBust = String(Date.now());
+  function bumpCacheBust() { cacheBust = String(Date.now()); }
+  function withBust(url) {
+    if (!url || url.indexOf('data:') === 0) return url;
+    return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'v=' + encodeURIComponent(cacheBust);
+  }
+  function isSafeRelativeUrl(u) {
+    return typeof u === 'string' && u.length > 0 && u.indexOf('/') === 0 && u.indexOf('//') !== 0;
+  }
+
   function citySvgUrl(city) {
     if (typeof city.svg === 'string' && city.svg &&
-        (city.svg.indexOf('/') === 0 || city.svg.indexOf('data:') === 0)) {
-      return city.svg;
+        (isSafeRelativeUrl(city.svg) || city.svg.indexOf('data:') === 0)) {
+      return withBust(city.svg);
     }
     const slug = city.slug || '';
-    return S.fileUrl('maps/cities/' + encodeURIComponent(slug) + '/' + encodeURIComponent(slug) + '.svg');
+    return withBust(S.fileUrl('maps/cities/' + encodeURIComponent(slug) + '/' + encodeURIComponent(slug) + '.svg'));
   }
 
   function siteImgUrl(site) {
-    if (typeof site.svg === 'string' && site.svg && site.svg.indexOf('/') === 0) return site.svg;
-    if (typeof site.png === 'string' && site.png && site.png.indexOf('/') === 0) return site.png;
+    if (isSafeRelativeUrl(site.svg)) return withBust(site.svg);
+    if (isSafeRelativeUrl(site.png)) return withBust(site.png);
     const slug = site.slug || '';
-    return S.fileUrl('maps/sites/' + encodeURIComponent(slug) + '/' + encodeURIComponent(slug) + '.png');
+    return withBust(S.fileUrl('maps/sites/' + encodeURIComponent(slug) + '/' + encodeURIComponent(slug) + '.png'));
   }
 
   /* ----- cards ----- */
@@ -133,6 +143,7 @@
         failLabel: 'City mapping failed'
       }).then((result) => {
         if (!result || S.state.campaign !== camp) return;
+        bumpCacheBust();
         return refreshCities();
       }).catch(() => {
         if (S.state.campaign === camp) refreshCities();
@@ -192,12 +203,12 @@
       img.alt = label + ' scene';
       img.onload = () => { media.innerHTML = ''; media.appendChild(img); };
       img.onerror = () => { media.innerHTML = ''; media.appendChild(S.emptyState('scene.svg missing')); };
-      img.src = result.svg;
+      img.src = isSafeRelativeUrl(result.svg) ? withBust(result.svg) : '';
       const links = fig.querySelector('.site-result-links');
       [['uvtt', ' (Foundry UVTT)'], ['png', ' (battlemap image)'], ['scene', ' (scene.json)']]
         .forEach(([key, suffix]) => {
           const url = result[key];
-          if (!url) return;
+          if (!isSafeRelativeUrl(url)) return;
           const fname = String(url).split('/').pop();
           links.appendChild(S.el(
             '<a class="result-link" href="' + S.esc(url) + '" download="' + S.esc(fname) + '">' +
@@ -223,6 +234,7 @@
         failLabel: 'Scene generation failed'
       }).then((result) => {
         if (!result || S.state.campaign !== camp) return;
+        bumpCacheBust();
         showSiteResult(result);
         return refreshCities();
       }).catch(() => {
@@ -321,14 +333,14 @@
   const HEIGHTMAP_TEMPLATES = ['volcano', 'highIsland', 'lowIsland', 'continents',
     'archipelago', 'atoll', 'mediterranean', 'peninsula', 'pangea', 'isthmus',
     'shattered', 'taklamakan', 'oldWorld', 'fractious'];
-  // [class, server key, label, hint, min] — min mirrors the server's
+  // [class, server key, label, hint, min, max] — mirrors the server's
   // _OPTION_RANGES (maps.py) so a legal-looking form cannot 422 at submit
   const STEER_FIELDS = [
-    ['opt-cultures', 'cultures', 'Cultures', '1-30', 1],
-    ['opt-states', 'states', 'States', '1-60', 1],
-    ['opt-burgs', 'burgs', 'Burgs', '50-5000', 50],
-    ['opt-precip', 'precipitation', 'Precipitation', '5-500', 5],
-    ['opt-lat', 'latitude', 'Latitude band', '0 far north .. 100 far south', 0],
+    ['opt-cultures', 'cultures', 'Cultures', '1-30', 1, 30],
+    ['opt-states', 'states', 'States', '1-60', 1, 60],
+    ['opt-burgs', 'burgs', 'Burgs', '50-5000', 50, 5000],
+    ['opt-precip', 'precipitation', 'Precipitation', '5-500', 5, 500],
+    ['opt-lat', 'latitude', 'Latitude band', '0 far north .. 100 far south', 0, 100],
   ];
 
   function steerControlsHtml() {
@@ -337,13 +349,13 @@
     const templates = ['<option value="">random (per seed)</option>']
       .concat(HEIGHTMAP_TEMPLATES.map((t) => `<option value="${t}">${t}</option>`))
       .join('');
-    const nums = STEER_FIELDS.map(([cls, , label, range, min]) =>
+    const nums = STEER_FIELDS.map(([cls, , label, range, min, max]) =>
       `<label class="field"><span class="field-label">${label}</span>` +
-      `<input type="number" class="input ${cls}" min="${min}" placeholder="${range}"></label>`).join('');
+      `<input type="number" class="input ${cls}" min="${min}" max="${max}" step="1" placeholder="${range}"></label>`).join('');
     const temps = [['opt-equator', 'equator'], ['opt-north', 'north_pole'], ['opt-south', 'south_pole']]
       .map(([cls, label]) =>
         `<label class="field"><span class="field-label">${label} &deg;C</span>` +
-        `<input type="number" class="input ${cls}" placeholder="&plusmn;60"></label>`).join('');
+        `<input type="number" class="input ${cls}" min="-60" max="60" step="1" placeholder="&plusmn;60"></label>`).join('');
     return (
       `<div class="steer-grid">` +
         `<label class="field"><span class="field-label">Culture set</span>` +
@@ -524,6 +536,7 @@
         failLabel: 'World generation failed'
       }).then((result) => {
         if (!result) return;
+        bumpCacheBust();
         S.rerenderIfCurrent('maps', camp); // full re-render: hero, burg list, geography
       }).catch(() => {
         btn.disabled = forceTgl ? !forceTgl.checked : false;
@@ -557,6 +570,7 @@
         body: {}, btn: btn, errBox: errBox, log: log
       }).then((result) => {
         if (!result) return;
+        bumpCacheBust();
         S.toast('World map rendered', 'ok');
         S.rerenderIfCurrent('maps', camp); // hero re-checks world/map.svg on render
       }).catch(() => {});
@@ -601,7 +615,7 @@
       hero.classList.add('hidden');
       maybeShowRenderPanel();
     };
-    heroImg.src = S.fileUrl('world/map.svg');
+    heroImg.src = withBust(S.fileUrl('world/map.svg'));
     holder.appendChild(heroImg);
     root.appendChild(hero);
 
@@ -669,18 +683,27 @@
     await refreshCities();
     if (S.state.campaign !== camp) return;
 
+    let geoError = null;
     try {
       geoData = await S.api('/api/campaign/' + encodeURIComponent(camp) + '/geography');
     } catch (err) {
       if (S.state.campaign !== camp) return;
       if (!err || err.status !== 404) {
+        geoError = err;
         burgSlot.innerHTML = '';
-        burgSlot.appendChild(S.errorPanel(err, "Burgs come from geography; it could not be loaded."));
+        burgSlot.appendChild(S.errorPanel(err, 'Burgs come from geography; it could not be loaded.'));
       }
     }
     if (S.state.campaign !== camp) return;
 
     worldSlot.innerHTML = '';
+    if (geoError) {
+      // Never pretend geography is absent when /geography failed (422/500):
+      // an un-gated worldgen form would risk overwriting a corrupt-but-present world.
+      worldSlot.appendChild(S.errorPanel(geoError,
+        'World geography could not be loaded — fix the error before regenerating the world.'));
+      return;
+    }
     worldSlot.appendChild(worldGenForm(geoData));
 
     burgSlot.innerHTML = '';

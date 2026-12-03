@@ -328,6 +328,36 @@ async function main() {
     assert.ok(strip.textContent.indexOf('Queued: forecast') !== -1,
       'the genuinely queued job still shows, with its position');
     assert.ok(strip.textContent.indexOf('position 1') !== -1);
+    // no stray middot between "Running: week" and its ETA "(typically ...)"
+    assert.ok(!/Running: week\s*·\s*\(typically/.test(strip.textContent),
+      'no stray middot before running ETA: ' + strip.textContent);
+    return null;
+  });
+
+  await ok('cancelled-only queue renders no empty queue strip (ticket 86)', async () => {
+    global.document = newPage();
+    installFetch([
+      { method: 'GET', match: (u) => /\/jobs$/.test(u),
+        reply: () => ({ running: null,
+          queued: [{ id: 'j-dead', kind: 'map-site', status: 'cancelled' }] }) }
+    ]);
+    S.pollQueueStrip();
+    await flush();
+    assert.strictEqual(document.querySelector('.queue-strip'), null,
+      'a queue with only cancelled jobs must not render an empty strip');
+    return null;
+  });
+
+  await ok('fileUrl encodes #, ?, % path segments and md protects wiki-links in tables & code spans (ticket 86)', () => {
+    S.state.campaign = 'ashfall';
+    const url = S.fileUrl('lore/entities/House #3? 100%.md');
+    assert.strictEqual(url,
+      '/campaign-file/ashfall/lore/entities/House%20%233%3F%20100%25.md');
+    const html = S.md('| Name | Note |\n| --- | --- |\n| [[Old Keep|The Keep]] | use `a*b*c` |');
+    assert.ok(html.indexOf('<td>The Keep</td>') !== -1,
+      'wiki-link pipe inside table cell must not split columns: ' + html);
+    assert.ok(html.indexOf('<code>a*b*c</code>') !== -1,
+      'asterisks inside inline code must not become <em>: ' + html);
     return null;
   });
 }

@@ -1,6 +1,6 @@
 # 86 — Fix frontend broken workflows, error surfaces, URL/logtail bugs, and UX/a11y polish
 
-**Status:** proposed
+**Status:** completed (2026-12-03)
 **Priority:** P2 — `maps.js` erases its own `/geography` error panel; `sessions.js` `party_disclosure` cards cannot be resolved and desync on 409; damaged proposal/forecast bundles deadlock the UI
 **Area:** `studio/static/js/maps.js`, `studio/static/js/sessions.js`, `studio/static/js/sim.js`, `studio/static/js/places.js`, `studio/static/js/knowledge.js`, `studio/static/js/world.js`, `studio/static/js/review.js`, `studio/static/js/logtail.js`, `studio/static/js/core.js`, `studio/static/style.css`, `studio/static/index.html`
 **Found by:** adversarial review 2026-12-02
@@ -39,8 +39,17 @@
 
 ## Acceptance criteria
 
-- [ ] `maps.js` preserves the `/geography` error panel on 422/500 instead of wiping it with `"No geography yet"` — pinned by `studio/tests/js/test_maps_geo_error.cjs`
-- [ ] `sessions.js` renders a working fact picker for unresolved `party_disclosure` cards, updates local `draft.revision` after `saveDraft()` even if `/prepare` 409s, and uses `runJob()` for extract — pinned by `studio/tests/js/test_sessions_staging.cjs`
-- [ ] `sim.js` renders a working Discard button when `/simulation/proposal` or `/simulation/forecast` returns 422 — pinned by `studio/tests/js/test_damaged_bundle_discard.cjs`
-- [ ] `logtail.js` uses `lastIndexOf` (no duplicate replay on repeated lines); `core.js` `fileUrl()` encodes `#`/`?`/`%` segments and queue strip omits empty bars/stray middots — pinned by `studio/tests/js/test_logtail.cjs` and `test_core_banners.cjs`
-- [ ] `knowledge.js` treats 404 `/simulation` as empty state (not error), `places.js` preserves Link retry button and surfaces `section_errors`, and gitless `unavailable` snapshots never toast `"click Retry snapshot"` — pinned by `studio/tests/js/test_failure_honesty.cjs`
+- [x] `maps.js` preserves the `/geography` error panel on 422/500 instead of wiping it with `"No geography yet"` — pinned by `studio/tests/js/test_maps_geo_error.cjs`
+- [x] `sessions.js` renders a working fact picker for unresolved `party_disclosure` cards, updates local `draft.revision` after `saveDraft()` even if `/prepare` 409s, and uses `runJob()` for extract — pinned by `studio/tests/js/test_sessions_staging.cjs`
+- [x] `sim.js` renders a working Discard button when `/simulation/proposal` or `/simulation/forecast` returns 422 — pinned by `studio/tests/js/test_damaged_bundle_discard.cjs`
+- [x] `logtail.js` uses `lastIndexOf` (no duplicate replay on repeated lines); `core.js` `fileUrl()` encodes `#`/`?`/`%` segments and queue strip omits empty bars/stray middots — pinned by `studio/tests/js/test_logtail.cjs` and `test_core_banners.cjs`
+- [x] `knowledge.js` treats 404 `/simulation` as empty state (not error), `places.js` preserves Link retry button and surfaces `section_errors`, and gitless `unavailable` snapshots never toast `"click Retry snapshot"` — pinned by `studio/tests/js/test_failure_honesty.cjs`
+
+## Implementation notes (2026-12-03)
+
+- `studio/static/js/maps.js`: kept `geoError` flag so 422/500 `/geography` errors preserve both `burgSlot` and `worldSlot` error panels instead of falling through to `"No geography yet"` or an un-gated worldgen form; added cache-busting query params on refreshed map URLs, strict leading-slash URL checks, and integer `step="1"`/`max` bounds on steering inputs.
+- `studio/static/js/sessions.js`: added `<select class="ssn-disc-target">` fact picker for `party_disclosure` cards (active campaign facts + draft `knowledge_fact` suggestions); synced local `draft.revision`, `draft.suggestions`, and card `data-id`s immediately after `saveDraft()` so a subsequent 409 on `/prepare` never desyncs; routed extract through `S.runJob()` with log tail and queue cancel support; added loading state and Back button in `ssn-open`; removed `.ssn-empty-note` when adding cards.
+- `studio/static/js/sim.js` & `review.js`: added Discard damaged proposal / forecast buttons on 422 load failures; stopped toasting `"use the Retry snapshot button"` for gitless `unavailable` snapshots; replaced green `.success-panel` on `"Completion blocked:"` with `.warning-panel`; disabled `+ New project` with 0 factions; enforced `^obsidian://` scheme check and clean timer disarming in `armed()`.
+- `studio/static/js/knowledge.js`, `places.js`, `world.js`: treated 404 `/simulation` and `/geography` as empty states; deduplicated `/disclosure` fetch; synced Briefing Markdown `href` on input; preserved Link retry button, cleared stacked Suggested Joins errors, reverted `<select>` on failed `preferred_map` PATCH, surfaced `section_errors`, added truncation indicators, rendered lore body via `S.md()`, and matched visibility pill classes in `places.js`; added `target="_blank" rel="noopener"` on `/atlas`, dirty-check on style file switch, integer count validation, and keyboard support (`tabindex="0" role="button"` + Enter/Space) on clickable rows.
+- `studio/static/js/logtail.js`, `core.js`, `index.html`, `style.css`: switched `logtail.js` to `lastIndexOf`; segment-encoded `fileUrl()`; fixed empty cancelled-only queue strip and stray middot before running ETA; protected `` `code` `` spans and `[[Target|Display]]` table pipes in `md()`; added modal focus trap/Escape/restore, ARIA tab roles, `CSS.escape()` on tab queries, `#toasts` bottom-right placement, `.table-scroll`/`.warning-panel` styling, and print-media hiding for strips/banners.
+- Verified all 29 `studio/tests/js/test_*.cjs` suites pass.
