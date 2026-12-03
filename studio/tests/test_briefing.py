@@ -231,3 +231,57 @@ def write_yaml(path, doc):
     import yaml
     path.write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True,
                                    width=100), encoding="utf-8")
+
+
+def test_briefing_caches_page_and_chronicle_loads(
+        client, tmp_spine_root, monkeypatch):
+    """Ticket 81: briefing.build() loads entity_pages and chronicles at most
+    once regardless of event count, skips non-dict/bool-week entries, and
+    handles non-int pending proposal weeks without crashing."""
+    import briefing
+    import proposals
+    import spine
+
+    state_path = tmp_spine_root / "testvale" / "simulation" / "state.yaml"
+    state = yaml_load(state_path)
+    state["events"] = [
+        {"week": 1, "actor": "wardens", "text": f"Patrol {i}"}
+        for i in range(25)
+    ] + [
+        "not-a-dict-event",
+        {"week": True, "actor": "wardens", "text": "Bool week should skip"},
+    ]
+    state["rumors"] = [
+        "not-a-dict-rumor",
+        {"born_week": True, "claim": "Bool rumor week", "fidelity": "hearsay"},
+        {"born_week": 2, "claim": "Real rumor", "fidelity": "hearsay"},
+    ]
+    write_yaml(state_path, state)
+
+    # Pending proposal with a string proposed_week must not crash sorting
+    monkeypatch.setattr(
+        proposals, "find_pending",
+        lambda _name: {"proposal_id": "prop-str", "base_week": 3,
+                       "proposed_week": "four"})
+
+    page_calls = []
+    chron_calls = []
+    real_pages = spine.entity_pages
+    real_chron = spine.chronicles
+
+    def counted_pages(name):
+        page_calls.append(name)
+        return real_pages(name)
+
+    def counted_chron(name):
+        chron_calls.append(name)
+        return real_chron(name)
+
+    monkeypatch.setattr(spine, "entity_pages", counted_pages)
+    monkeypatch.setattr(spine, "chronicles", counted_chron)
+
+    doc = briefing.build("testvale", since_week=0)
+    assert len(page_calls) == 1, page_calls
+    assert len(chron_calls) == 1, chron_calls
+    assert doc["total"] == 27  # 25 events + 1 real rumor + 1 pending proposal
+    assert not any("Bool" in (i.get("title") or "") for i in doc["items"])

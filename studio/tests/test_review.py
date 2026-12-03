@@ -348,10 +348,10 @@ def test_approve_refuses_case_colliding_page_drafts(client, tmp_spine_root):
 
 def test_approve_refuses_case_colliding_stub_and_page_draft(
         client, tmp_spine_root):
-    """The same guard covers stub pages (ticket 28): an entry stubbing the
-    new name 'ASHEN ORDER' while a page draft in the same batch writes
-    'Ashen Order' would double-write one file on a case-insensitive
-    filesystem — refused like the draft/draft collision, nothing written."""
+    """Ticket 81: when a batch contains a full page draft ('Ashen Order')
+    AND a timeline entry whose new_names stubs the same name in a different
+    case ('ASHEN ORDER'), the richer page draft wins and the stub is skipped
+    case-insensitively (no double-write, no false 409)."""
     path = _write_pending(tmp_spine_root, "lore/pending-pages-2.yaml", {
         "entries": [
             {"id": "page-1", "when": "week 9", "title": "Ashen Order",
@@ -365,12 +365,13 @@ def test_approve_refuses_case_colliding_stub_and_page_draft(
     })
     r = client.post("/api/campaign/testvale/review/approve",
                     json={"file": "lore/pending-pages-2.yaml", "all": True})
-    assert r.status_code == 409, r.text
-    assert "conflict" in r.json()["error"].lower()
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["pages"] == 1 and body["stubs"] == 0
     ents = tmp_spine_root / "testvale" / "lore" / "entities"
-    assert not [p for p in ents.glob("*shen*")]
-    assert len(_timeline_entries(tmp_spine_root)) == 2
-    assert path.exists()  # refused: the pending file is untouched
+    assert (ents / "Ashen Order.md").is_file()
+    assert "The draft's body." in (ents / "Ashen Order.md").read_text("utf-8")
+    assert not path.exists()
 
 
 def test_delete_removes_entries_and_empty_file(client, tmp_spine_root):
@@ -534,3 +535,107 @@ def test_pending_file_rejects_nested_subdirectories(client, tmp_spine_root):
                     json={"file": "archive/lore/pending-old.yaml", "all": True})
     assert r.status_code == 422, r.text
     assert nested.is_file(), "nested file must never be deleted"
+
+
+def test_review_approve_robustness_and_check_cache(
+        client, tmp_spine_root, monkeypatch):
+    """Ticket 81:
+    1. GET /review caches check.py results by (path, content sha256).
+    2. Scalar aliases / new_names do not split into single characters.
+    3. Case-colliding page + stub batches dedup cleanly (page wins).
+    4. Non-UTF-8 pending and timeline files return 422 / finding, not 500.
+    5. Duplicate IDs in pending file refuse selective approval with 422.
+    6. Pre-publish unexpected exceptions do not return a false 'staged
+       transaction is kept' recovery 500.
+    """
+    import engines
+    import routers.review as rr
+
+    rr._clear_check_cache()
+    check_calls = []
+
+    def fake_check(path, timeout=20):
+        check_calls.append(str(path))
+        return [{"rule": "test/note", "level": "suggestion", "line": 3,
+                 "note": "cached finding"}]
+
+    monkeypatch.setattr(engines, "run_check", fake_check)
+
+    # 1. check.py cache: two GET /review polls on unchanged file -> 1 call
+    p1 = _write_pending(tmp_spine_root, "lore/pending-cache-1.yaml", {
+        "entries": [
+            {"id": "p1", "when": "week 4", "title": "House Ferrand",
+             "text": "Merchants of salt.", "source": "authored",
+             "page": {"kind": "faction", "aliases": "Ferrand House"}},
+            {"id": "t0010", "when": "week 4", "title": "Charter signed",
+             "text": "Signed with Bob.", "source": "authored",
+             "new_names": "Bob"},
+            {"id": "t0011", "when": "week 4", "title": "Another mention",
+             "text": "Mentions house ferrand.", "source": "authored",
+             "new_names": ["house ferrand"]},
+        ],
+    })
+    assert client.get("/api/campaign/testvale/review").status_code == 200
+    assert client.get("/api/campaign/testvale/review").status_code == 200
+    assert len(check_calls) == 1, check_calls
+    # Modifying file bytes invalidates the cache entry
+    p1.write_text(p1.read_text("utf-8") + "\n# touched\n", encoding="utf-8")
+    assert client.get("/api/campaign/testvale/review").status_code == 200
+    assert len(check_calls) == 2, check_calls
+
+    # 2 & 3. Scalar aliases/new_names + case-colliding page/stub batch
+    r_ok = client.post("/api/campaign/testvale/review/approve",
+                       json={"file": "lore/pending-cache-1.yaml", "all": True})
+    assert r_ok.status_code == 200, r_ok.text
+    ents = tmp_spine_root / "testvale" / "lore" / "entities"
+    assert (ents / "House Ferrand.md").is_file()
+    hf_text = (ents / "House Ferrand.md").read_text("utf-8")
+    assert "Ferrand House" in hf_text
+    assert "- F\n" not in hf_text
+    assert (ents / "Bob.md").is_file()
+    assert not (ents / "B.md").exists()
+
+    # 4. Non-UTF-8 pending file degrades in GET /review and 422s on approve
+    bad_p = tmp_spine_root / "testvale" / "lore" / "pending-badbytes.yaml"
+    bad_p.write_bytes(b"\xff\xfe not utf-8")
+    r_get_bad = client.get("/api/campaign/testvale/review")
+    assert r_get_bad.status_code == 200, r_get_bad.text
+    assert any(i["id"] == "unparseable:lore/pending-badbytes.yaml"
+               for i in r_get_bad.json()["items"])
+    r_app_bad = client.post("/api/campaign/testvale/review/approve",
+                            json={"file": "lore/pending-badbytes.yaml",
+                                  "all": True})
+    assert r_app_bad.status_code == 422, r_app_bad.text
+    bad_p.unlink()
+
+    # 5. Duplicate IDs in pending file refused on selective approve (422)
+    _write_pending(tmp_spine_root, "lore/pending-dupes.yaml", {
+        "entries": [
+            {"id": "dup1", "when": "w4", "title": "A", "text": "a",
+             "source": "authored"},
+            {"id": "dup1", "when": "w4", "title": "B", "text": "b",
+             "source": "authored"},
+        ],
+    })
+    r_dup = client.post("/api/campaign/testvale/review/approve",
+                        json={"file": "lore/pending-dupes.yaml",
+                              "ids": ["dup1"]})
+    assert r_dup.status_code == 422 and "duplicate" in r_dup.json()["error"]
+
+    # 6. Pre-publish bug does NOT produce misleading 'staged transaction is
+    # kept' recovery 500
+    from fastapi.testclient import TestClient
+    import server
+    _write_pending(tmp_spine_root, "lore/pending-prebug.yaml", {
+        "entries": [{"id": "pb1", "when": "w4", "title": "Prebug",
+                     "text": "body", "source": "authored"}],
+    })
+    monkeypatch.setattr(rr, "_append_approved",
+                        lambda *a, **kw: (_ for _ in ()).throw(
+                            RuntimeError("boom before publish")))
+    safe_client = TestClient(server.app, raise_server_exceptions=False)
+    r_pre = safe_client.post(
+        "/api/campaign/testvale/review/approve",
+        json={"file": "lore/pending-prebug.yaml", "all": True})
+    assert r_pre.status_code == 500
+    assert "staged transaction is kept" not in r_pre.text

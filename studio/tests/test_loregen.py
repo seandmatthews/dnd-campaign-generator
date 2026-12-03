@@ -399,3 +399,50 @@ def test_prompts_consuming_fed_text_mark_it_untrusted(
     assert len(page_calls) == 2
     assert UNTRUSTED in page_calls[0], \
         "the missing-pages prompt must mark the fed pages untrusted data"
+
+
+def test_missing_pages_validation_and_json_extract(
+        client, tmp_spine_root, monkeypatch):
+    """Ticket 81:
+    1. post_missing_pages returns 422 on limit <= 0, targets == [], or when
+       there are no dangling wiki-links (sync FedOrRefused preflight).
+    2. loregen._canon_findings parses JSON surrounded by [bracketed] prose.
+    """
+    import llm_client
+    import simdesign
+
+    # Add a dangling link so limit/targets validation is tested against a
+    # campaign that otherwise HAS missing-page targets
+    (tmp_spine_root / CAMP / "lore" / "entities" / "Kestra.md").write_text(
+        "---\nname: Kestra\n---\n\nSworn to [[the Ash Wardens]].\n",
+        encoding="utf-8")
+
+    r_lim0 = client.post(f"/api/campaign/{CAMP}/lore/pages/missing",
+                         json={"limit": 0})
+    assert r_lim0.status_code == 422, r_lim0.text
+    r_lim_neg = client.post(f"/api/campaign/{CAMP}/lore/pages/missing",
+                            json={"limit": -3})
+    assert r_lim_neg.status_code == 422, r_lim_neg.text
+    r_empty = client.post(f"/api/campaign/{CAMP}/lore/pages/missing",
+                          json={"targets": []})
+    assert r_empty.status_code == 422, r_empty.text
+    r_unknown = client.post(f"/api/campaign/{CAMP}/lore/pages/missing",
+                            json={"targets": ["Nonexistent Link"]})
+    assert r_unknown.status_code == 422, r_unknown.text
+
+    # _canon_findings parses JSON even when surrounding prose uses [brackets]
+    raw_reply = (
+        "Note [1]: I audited the draft carefully [see section 2].\n"
+        '[{"severity": "warning", "quote": "burned the pier", '
+        '"note": "pier was not mentioned in state"}]\n'
+        "End of audit [done]."
+    )
+    monkeypatch.setattr(llm_client, "complete", lambda *a, **kw: raw_reply)
+    findings = loregen._canon_findings("entries: []", "meta: {}", "p.yaml",
+                                       lambda _s: None)
+    assert len(findings) == 1, findings
+    assert findings[0]["level"] == "warning"
+    assert "pier" in findings[0]["note"]
+
+    # simdesign._ETHOS carries untrusted-data framing
+    assert "untrusted" in simdesign._ETHOS.lower()

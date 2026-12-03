@@ -306,3 +306,32 @@ def test_copy_in_clears_engine_home_run_outputs(
         "a killed run's tmp litter is swept at copy-in"
     # the copy-in itself still works: canon state now lives in the home
     assert "clock" in engines.engine_state_path().read_text(encoding="utf-8")
+
+
+def test_find_active_ignores_staging(tmp_spine_root):
+    """Ticket 81: forecasts.find_active() skips *.staging temp directories,
+    and forecasts.load() turns non-UTF-8 week files into ForecastError."""
+    froot = tmp_spine_root / "testvale" / "simulation" / "forecasts"
+    staging = froot / "20991231T235959-zzzz.staging"
+    staging.mkdir(parents=True)
+    (staging / "manifest.yaml").write_text(
+        "schema_version: 1\nforecast_id: fake\nstatus: active\n",
+        encoding="utf-8",
+    )
+    assert forecasts.find_active("testvale") is None
+
+    # Non-UTF-8 week file in a real bundle -> ForecastError (not UnicodeDecodeError)
+    real = froot / "20261202T120000-abcd"
+    real.mkdir(parents=True)
+    (real / "manifest.yaml").write_text(
+        "schema_version: 1\nforecast_id: 20261202T120000-abcd\nstatus: active\n",
+        encoding="utf-8",
+    )
+    (real / "week-0004.yaml").write_bytes(b"\xff\xfe invalid utf-8")
+    assert forecasts.find_active("testvale")["forecast_id"] == "20261202T120000-abcd"
+    try:
+        forecasts.load("testvale", "20261202T120000-abcd")
+    except forecasts.ForecastError as e:
+        assert "damaged" in str(e)
+    else:
+        raise AssertionError("expected ForecastError on non-UTF-8 week file")

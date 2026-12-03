@@ -44,6 +44,14 @@ class ProposalError(Exception):
     """Proposal-store problem that maps to a 4xx response."""
 
 
+class ProposalNotFound(ProposalError):
+    """Unknown proposal id — maps to 404."""
+
+
+class ProposalInvalidId(ProposalError):
+    """Malformed proposal id — maps to 422."""
+
+
 def _root(campaign_dir: Path) -> Path:
     return campaign_dir / "simulation" / "proposals"
 
@@ -55,7 +63,7 @@ def _bundle(name: str, proposal_id: str) -> Path:
             or ".." in proposal_id
             or proposal_id != proposal_id.rstrip(" .")
             or spine.windows_hostile_stem(Path(proposal_id).stem)):
-        raise ProposalError(f"invalid proposal id: {proposal_id!r}")
+        raise ProposalInvalidId(f"invalid proposal id: {proposal_id!r}")
     return _root(spine.campaign_dir(name)) / proposal_id
 
 
@@ -219,7 +227,7 @@ def set_status(name: str, proposal_id: str, status: str,
     bdir = _bundle(name, proposal_id)
     manifest_path = bdir / "proposal.yaml"
     if not manifest_path.is_file():
-        raise ProposalError(f"no such proposal: {proposal_id}")
+        raise ProposalNotFound(f"no such proposal: {proposal_id}")
     try:
         manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):

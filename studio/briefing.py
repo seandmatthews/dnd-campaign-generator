@@ -32,9 +32,19 @@ DISCLOSURE_SCHEMA = 1
 # ------------------------------------------------------------------ briefing
 
 
-def _page_ref(name: str, actor: str):
+def _is_int_week(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _page_ref(name: str, actor: str, pages_by_id: dict | None = None,
+              pages_by_name: dict | None = None):
     """The entity page for an actor, when one exists — wiki-link label only
     (the file name IS the page title, which is public canon by design)."""
+    if pages_by_id is not None and pages_by_name is not None:
+        hit = pages_by_id.get(actor) or pages_by_name.get(str(actor).lower())
+        if hit:
+            return {"type": "page", "file": hit["file"], "label": hit["name"]}
+        return None
     try:
         for p in spine.entity_pages(name):
             if p["id"] == actor or p["name"].lower() == str(actor).lower():
@@ -44,7 +54,13 @@ def _page_ref(name: str, actor: str):
     return None
 
 
-def _chronicle_ref(name: str, week):
+def _chronicle_ref(name: str, week, chronicles_by_week: dict | None = None):
+    if chronicles_by_week is not None:
+        c = chronicles_by_week.get(week)
+        if c:
+            return {"type": "chronicle", "file": c["file"],
+                    "label": f"week {week} — {c['title']}"}
+        return None
     for c in spine.chronicles(name):
         if c["week"] == week:
             return {"type": "chronicle", "file": c["file"],
@@ -64,6 +80,59 @@ def build(name: str, since_week: int = 0, focus=None,
     focus = [str(f).strip() for f in (focus or []) if str(f).strip()]
     items = []
 
+    # Load entity pages and chronicles ONCE per build() call (sharing the
+    # vault index with quests.briefing_section below) instead of re-parsing
+    # the vault/chronicles on every event (O(P+C+E) vs O(E*(P+C))).
+    pages_by_id: dict = {}
+    pages_by_name: dict = {}
+    chronicles_by_week: dict = {}
+    idx_loaded = False
+    try:
+        import links
+        idx = links.build_index(name)
+        for p in idx.get("pages") or []:
+            if not isinstance(p, dict):
+                continue
+            src = p.get("source")
+            if src == "entity":
+                pid = p.get("id")
+                if pid and pid not in pages_by_id:
+                    pages_by_id[pid] = p
+                pname = str(p.get("name") or "").lower()
+                if pname and pname not in pages_by_name:
+                    pages_by_name[pname] = p
+            elif src == "chronicle":
+                w = p.get("week")
+                if w not in chronicles_by_week:
+                    chronicles_by_week[w] = {
+                        "week": w, "file": p.get("file"),
+                        "title": p.get("name"),
+                    }
+        idx_loaded = True
+    except Exception:  # noqa: BLE001 — fallback to direct loads on corrupt page
+        pass
+
+    if not idx_loaded:
+        try:
+            for p in spine.entity_pages(name):
+                if not isinstance(p, dict):
+                    continue
+                pid = p.get("id")
+                if pid and pid not in pages_by_id:
+                    pages_by_id[pid] = p
+                pname = str(p.get("name") or "").lower()
+                if pname and pname not in pages_by_name:
+                    pages_by_name[pname] = p
+        except Exception:  # noqa: BLE001 — refs are best effort
+            pass
+
+        try:
+            for c in spine.chronicles(name):
+                if isinstance(c, dict) and c.get("week") not in chronicles_by_week:
+                    chronicles_by_week[c.get("week")] = c
+        except Exception:  # noqa: BLE001 — refs are best effort
+            pass
+
     def relevant(text, actors):
         if not focus:
             return True
@@ -73,22 +142,27 @@ def build(name: str, since_week: int = 0, focus=None,
 
     # 1. approved changes: the week's events (the mechanical record)
     for ev in state.get("events") or []:
+        if not isinstance(ev, dict):
+            continue
         week = ev.get("week")
-        if not isinstance(week, int) or week <= since_week:
+        if not _is_int_week(week) or week <= since_week:
             continue
         actor = str(ev.get("actor") or "world")
         if not relevant(ev.get("text"), {actor}):
             continue
-        refs = [r for r in (_page_ref(name, actor),
-                            _chronicle_ref(name, week)) if r]
+        refs = [r for r in (
+            _page_ref(name, actor, pages_by_id, pages_by_name),
+            _chronicle_ref(name, week, chronicles_by_week)) if r]
         items.append({"kind": "event", "week": week, "actor": actor,
                       "title": ev.get("text"), "status": "canon",
                       "refs": refs})
 
     # 2. rumors born in the range
     for r in state.get("rumors") or []:
+        if not isinstance(r, dict):
+            continue
         born = r.get("born_week")
-        if not isinstance(born, int) or born <= since_week:
+        if not _is_int_week(born) or born <= since_week:
             continue
         if not relevant(r.get("claim"), set()):
             continue
@@ -135,8 +209,13 @@ def build(name: str, since_week: int = 0, focus=None,
                                "Review tab",
                       "status": "needs_attention", "refs": []})
 
-    items.sort(key=lambda i: (i.get("week") is None,
-                              -(i.get("week") or 0)))
+    def _sort_key(item):
+        w = item.get("week")
+        if _is_int_week(w):
+            return (False, -w)
+        return (True, 0)
+
+    items.sort(key=_sort_key)
     # decisions BEFORE the cap (ticket 14): the briefing's slice cuts
     # week-None items — stale facts, pending reviews — last, so `items`
     # can silently drop every decision from readers that stop at the cap;

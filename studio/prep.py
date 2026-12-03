@@ -183,8 +183,13 @@ def _unrevealed(name: str) -> tuple[list, list]:
     except spine.CampaignFileError as e:
         return [], [{"rule": "knowledge/unreadable", "level": "error",
                      "message": str(e), "source": knowledge.KNOWLEDGE_FILE}]
-    revealed = {r.get("fact_id") for r in
-                briefing.load_disclosure(name).get("revealed", [])}
+    try:
+        revealed = {r.get("fact_id") for r in
+                    briefing.load_disclosure(name).get("revealed", [])
+                    if isinstance(r, dict)}
+    except spine.CampaignFileError as e:
+        return [], [{"rule": "disclosure/unreadable", "level": "error",
+                     "message": str(e), "source": briefing.DISCLOSURE_FILE}]
     out = []
     for f in facts:
         if f.get("status") not in (None, "current"):

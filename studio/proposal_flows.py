@@ -266,6 +266,10 @@ def discard(name: str, pid: str) -> dict:
                 name, pid, "discarded",
                 decided_note="discarded by the DM; no canon "
                              "change ever happened")
+        except proposals.ProposalNotFound as e:
+            raise ProposalFlowError(404, str(e))
+        except proposals.ProposalInvalidId as e:
+            raise ProposalFlowError(422, str(e))
         except proposals.ProposalError as e:
             raise ProposalFlowError(409, str(e))
         out = {"discarded": pid}

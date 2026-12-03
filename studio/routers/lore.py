@@ -87,6 +87,12 @@ def _auto_accept_staged(name: str, result: dict, log) -> dict:
     return {**result, "auto_accept": "approved", "approval": approved}
 
 
+STYLE_TEXT_MAX = 64_000
+FOCUS_MAX = 1_000
+HINT_MAX = 500
+NAME_COUNT_MAX = 30
+
+
 class TextBody(BaseModel):
     text: str
 
@@ -167,7 +173,7 @@ def post_lore_obsidian(name: str):
     path = str(lore.resolve())
     try:
         return obsidian_vault.register(path)
-    except obsidian_vault.ObsidianConfigError as e:
+    except (obsidian_vault.ObsidianConfigError, OSError) as e:
         raise HTTPException(status_code=409, detail=str(e))
 
 
@@ -195,10 +201,39 @@ def post_missing_pages(name: str, body: MissingPagesBody | None = None):
     auto_accept = False
     if body is not None:
         if body.targets is not None:
-            targets = [t for t in body.targets if str(t).strip()]
-        if body.limit is not None and body.limit > 0:
+            targets = [str(t).strip() for t in body.targets if str(t).strip()]
+            if not targets:
+                raise HTTPException(
+                    status_code=422,
+                    detail="targets cannot be empty — omit targets to "
+                           "generate all missing pages")
+        if body.limit is not None:
+            if isinstance(body.limit, bool) or body.limit <= 0:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"limit must be a positive integer, got {body.limit!r}")
             limit = body.limit
         auto_accept = bool(body.auto_accept)
+
+    # Synchronous FedOrRefused preflight so refusals return 422 immediately
+    # instead of queuing a guaranteed-to-fail job.
+    groups = {links.normalize_key(t["target"]): t
+              for t in links.missing_page_targets(name)}
+    if not groups:
+        raise HTTPException(
+            status_code=422,
+            detail="no dangling wiki-links in the lore — nothing to write "
+                   "(fed-or-refused). Type [[Something New]] on an entity "
+                   "page (or in Obsidian) and it becomes a generation target")
+    if targets is not None:
+        wanted = [links.normalize_key(t) for t in targets
+                  if links.normalize_key(t) in groups]
+        if not wanted:
+            raise HTTPException(
+                status_code=422,
+                detail="none of the requested targets is a dangling link — "
+                       "the missing-page list may have changed; refresh and "
+                       "retry")
 
     def job(log):
         result = loregen.generate_missing_pages(d, targets, log=log,
@@ -241,6 +276,11 @@ def get_entity_page(name: str, page: str):
 @router.put("/api/campaign/{name}/lore/style/{file}")
 def put_style(name: str, file: str, body: TextBody):
     require_campaign(name)
+    if len(body.text) > STYLE_TEXT_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=f"style file text is {len(body.text)} characters; "
+                   f"limit is {STYLE_TEXT_MAX}")
     # the campaign lock like every other short canon writer (ticket 26):
     # an unlocked style PUT during a week job raced the job's
     # canon.snapshot, committing a half-published state under the wrong
@@ -265,6 +305,11 @@ def post_style(name: str, file: str, body: TextBody):
     snapshots it, exactly the write pair a week job must not interleave
     with."""
     require_campaign(name)
+    if len(body.text) > STYLE_TEXT_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=f"style file text is {len(body.text)} characters; "
+                   f"limit is {STYLE_TEXT_MAX}")
     if file.startswith("names-"):
         seeds = [ln for ln in body.text.splitlines()
                  if ln.strip() and not ln.strip().startswith("#")]
@@ -293,6 +338,10 @@ def post_style(name: str, file: str, body: TextBody):
 def post_entries(name: str, body: EntriesBody | None = None):
     d = require_campaign(name)
     focus = (body.focus if body is not None else "").strip()
+    if len(focus) > FOCUS_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=f"focus is {len(focus)} characters; limit is {FOCUS_MAX}")
     auto_accept = bool(body.auto_accept) if body is not None else False
     if not (d / "world" / "geography.yaml").is_file():
         raise HTTPException(
@@ -321,9 +370,18 @@ def post_name(name: str, body: NameBody):
     culture = (body.culture or "").strip()
     if not culture:
         raise HTTPException(status_code=422, detail="culture is required")
+    if isinstance(body.count, bool) or body.count < 1 or body.count > NAME_COUNT_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=f"count must be an integer between 1 and {NAME_COUNT_MAX}")
+    hint = (body.hint or "").strip()
+    if len(hint) > HINT_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=f"hint is {len(hint)} characters; limit is {HINT_MAX}")
     llm_client.begin_run()  # this request gets its own (fresh) call ceiling
     try:
-        names = loregen.name_candidates(d, culture, body.count, body.hint or "")
+        names = loregen.name_candidates(d, culture, body.count, hint)
     except loregen.FedOrRefused as e:
         raise HTTPException(status_code=422, detail=str(e))
     except llm_client.BudgetExceeded as e:

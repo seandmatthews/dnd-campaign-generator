@@ -776,3 +776,47 @@ def test_page_breaking_to_bad_frontmatter_between_load_and_reread_is_a_422(
     assert r.status_code == 422, r.text
     assert "lore/entities/The Trolls Tithe.md" in r.json()["error"]
     assert "could not be re-read" in r.json()["error"]
+
+
+def test_set_status_checks_revision_before_noop(client, camp, monkeypatch):
+    """Ticket 81:
+    1. quests.set_status() checks expected_page_revision BEFORE short-circuiting
+       on noop, so a stale client sees 409 even when the status happens to match.
+    2. routers/quests.py maps PublicationError to the canonical publication_500.
+    """
+    import publication
+
+    page = spine.campaign_dir(camp) / "lore" / "entities" / \
+        "The Trolls Tithe.md"
+    old_rev = publication.file_revision(page)
+    # Current status of The Trolls Tithe
+    current_status = quests.load(camp)["by_page"]["The Trolls Tithe"]["status"]
+
+    # Edit the page externally in Obsidian (keeping the same status)
+    page.write_text(page.read_text("utf-8") + "\nExternal edit.\n",
+                    encoding="utf-8")
+
+    # Requesting the SAME status with the OLD revision must 409, not noop 200
+    r_stale = client.patch(
+        f"/api/campaign/{camp}/quests/The%20Trolls%20Tithe",
+        json={"status": current_status, "expected_page_revision": old_rev})
+    assert r_stale.status_code == 409, r_stale.text
+
+    # Requesting with the CURRENT revision returns 200 noop
+    cur_rev = publication.file_revision(page)
+    r_noop = client.patch(
+        f"/api/campaign/{camp}/quests/The%20Trolls%20Tithe",
+        json={"status": current_status, "expected_page_revision": cur_rev})
+    assert r_noop.status_code == 200 and r_noop.json()["state"] == "noop"
+
+    # PublicationError maps to publication_500 (not raw 'internal error')
+    new_status = "resolved" if current_status != "resolved" else "active"
+    monkeypatch.setattr(
+        publication, "publish",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            publication.PublicationError("disk full")))
+    r_err = client.patch(
+        f"/api/campaign/{camp}/quests/The%20Trolls%20Tithe",
+        json={"status": new_status, "expected_page_revision": cur_rev})
+    assert r_err.status_code == 500, r_err.text
+    assert "staged transaction is kept" in r_err.json()["error"]

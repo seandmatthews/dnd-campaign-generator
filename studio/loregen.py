@@ -388,6 +388,40 @@ def full_ladder_findings(campaign_dir, pending_name, log=None):
 _CANON_PROMPT = engines.VERIFICATION / "prompts" / "canon-audit.md"
 
 
+def _extract_json_value(raw: str):
+    """Extract the first valid JSON findings array (empty or list of objects)
+    or object from model prose using JSONDecoder.raw_decode — immune to
+    [bracketed] prose or numeric citations like [1] around the payload."""
+    text = (raw or "").strip()
+    fences = re.findall(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+    candidates = [*fences, text] if fences else [text]
+    decoder = json.JSONDecoder()
+    empty_fallback = None
+    for chunk in candidates:
+        pos = 0
+        while pos < len(chunk):
+            next_arr = chunk.find("[", pos)
+            next_obj = chunk.find("{", pos)
+            starts = [i for i in (next_arr, next_obj) if i >= 0]
+            if not starts:
+                break
+            start = min(starts)
+            try:
+                val, _end = decoder.raw_decode(chunk, start)
+                if isinstance(val, dict):
+                    return val
+                if isinstance(val, list):
+                    if not val:
+                        if empty_fallback is None:
+                            empty_fallback = val
+                    elif all(isinstance(item, dict) for item in val):
+                        return val
+            except json.JSONDecodeError:
+                pass
+            pos = start + 1
+    return empty_fallback
+
+
 def _canon_findings(new_entries_yaml, state_text, pending_name, log):
     """One canon-audit LLM pass over the new entries. JSON tolerates fences;
     a failure to run or parse records one finding — never blocks."""
@@ -404,16 +438,10 @@ def _canon_findings(new_entries_yaml, state_text, pending_name, log):
     except Exception as e:  # noqa: BLE001
         return [_finding("prompts/canon-audit", "suggestion", "",
                          f"canon-audit could not run: {e}", file_=pending_name)]
-    m = re.search(r"\[.*\]|\{.*\}", raw, re.DOTALL)
-    if not m:
+    out = _extract_json_value(raw)
+    if out is None:
         return [_finding("prompts/canon-audit", "suggestion", "",
-                         "canon-audit could not run: no JSON in response",
-                         file_=pending_name)]
-    try:
-        out = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return [_finding("prompts/canon-audit", "suggestion", "",
-                         "canon-audit could not run: unparseable JSON",
+                         "canon-audit could not run: no parseable JSON in response",
                          file_=pending_name)]
     findings = out if isinstance(out, list) else [out]
     normalized = []
@@ -680,7 +708,7 @@ def generate_missing_pages(campaign_dir, targets=None, log=None, limit=None):
             "no dangling wiki-links in the lore — nothing to write "
             "(fed-or-refused). Type [[Something New]] on an entity page "
             "(or in Obsidian) and it becomes a generation target")
-    if targets:
+    if targets is not None:
         wanted = [links.normalize_key(t) for t in targets
                   if links.normalize_key(t) in groups]
         if not wanted:
@@ -690,7 +718,9 @@ def generate_missing_pages(campaign_dir, targets=None, log=None, limit=None):
         groups = {k: groups[k] for k in wanted}
     chosen = list(groups.values())[:6]  # the most-linked first
     if limit is not None:
-        chosen = chosen[:max(0, int(limit))]  # bound the run before it burns calls
+        if isinstance(limit, bool) or int(limit) <= 0:
+            raise FedOrRefused("limit must be a positive integer")
+        chosen = chosen[:int(limit)]  # bound the run before it burns calls
 
     blocks = []
     for t in chosen:

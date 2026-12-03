@@ -1,6 +1,6 @@
 # 81 — Fix `briefing.build()` O(E×(P+C)) disk explosion and router/review/loregen/simulation hardening
 
-**Status:** proposed
+**Status:** completed (2026-12-02)
 **Priority:** P2 — `briefing.build()` parses tens of thousands of files per request; polled `GET /review` spawns unbounded `check.py` subprocesses; `post_create_state` TOCTOU; review/lore/simulation error-mapping and input bugs
 **Area:** `studio/briefing.py`, `studio/prep.py`, `studio/forecasts.py`, `studio/loregen.py`, `studio/simdesign.py`, `studio/timeline.py`, `studio/routers/review.py`, `studio/routers/lore.py`, `studio/routers/simulation.py`, `studio/routers/quests.py`, `studio/routers/system.py`
 **Found by:** adversarial review 2026-12-02
@@ -36,8 +36,26 @@
 
 ## Acceptance criteria
 
-- [ ] `briefing.build()` calls `spine.entity_pages` and `spine.chronicles` at most once regardless of event count and handles malformed events/weeks — pinned by `studio/tests/test_briefing.py::test_briefing_caches_page_and_chronicle_loads`
-- [ ] `GET /review` caches `check.py` results by content hash; `review/approve` handles scalar `aliases`/`new_names`, case-colliding page+stub batches, non-UTF-8 files, and pre-publish errors without false recovery 500s — pinned by `studio/tests/test_review.py::test_review_approve_robustness_and_check_cache`
-- [ ] `post_missing_pages` returns 422 on `limit <= 0` or `targets: []`; `loregen._canon_findings` parses JSON surrounded by `[bracketed]` prose — pinned by `studio/tests/test_loregen.py::test_missing_pages_validation_and_json_extract`
-- [ ] `post_create_state` checks existence and `ensure_publishable_409` inside the campaign lock; `projects`/`why`/`discard` return accurate 404/422/502/503 status codes — pinned by `studio/tests/test_simulation.py::test_create_state_lock_and_simulation_error_mapping`
-- [ ] `forecasts.find_active()` ignores `*.staging` directories; `quests.set_status()` checks `expected_page_revision` before `noop` — pinned by `studio/tests/test_forecast.py::test_find_active_ignores_staging` and `test_quests.py::test_set_status_checks_revision_before_noop`
+- [x] `briefing.build()` calls `spine.entity_pages` and `spine.chronicles` at most once regardless of event count and handles malformed events/weeks — pinned by `studio/tests/test_briefing.py::test_briefing_caches_page_and_chronicle_loads`
+- [x] `GET /review` caches `check.py` results by content hash; `review/approve` handles scalar `aliases`/`new_names`, case-colliding page+stub batches, non-UTF-8 files, and pre-publish errors without false recovery 500s — pinned by `studio/tests/test_review.py::test_review_approve_robustness_and_check_cache`
+- [x] `post_missing_pages` returns 422 on `limit <= 0` or `targets: []`; `loregen._canon_findings` parses JSON surrounded by `[bracketed]` prose — pinned by `studio/tests/test_loregen.py::test_missing_pages_validation_and_json_extract`
+- [x] `post_create_state` checks existence and `ensure_publishable_409` inside the campaign lock; `projects`/`why`/`discard` return accurate 404/422/502/503 status codes — pinned by `studio/tests/test_simulation.py::test_create_state_lock_and_simulation_error_mapping`
+- [x] `forecasts.find_active()` ignores `*.staging` directories; `quests.set_status()` checks `expected_page_revision` before `noop` — pinned by `studio/tests/test_forecast.py::test_find_active_ignores_staging` and `test_quests.py::test_set_status_checks_revision_before_noop`
+
+## Implementation notes (2026-12-02)
+
+- **`studio/briefing.py`, `studio/prep.py`, `studio/forecasts.py`:**
+  - `briefing.build()` loads entity pages and chronicles once via `links.build_index(name)` (sharing the vault cache with `quests.briefing_section()` and falling back to single-pass direct loads on corrupt pages), skips non-dict events/rumors and boolean weeks, and sorts non-int pending proposal weeks safely.
+  - `prep._unrevealed()` catches `CampaignFileError` from `briefing.load_disclosure()` and surfaces a `disclosure/unreadable` finding.
+  - `forecasts.find_active()` skips `*.staging` directories; `forecasts.load()` catches `UnicodeDecodeError`/`ValueError` and guards non-int weeks; added `ForecastNotFound` (404) and `ForecastInvalidId` (422).
+- **`studio/routers/review.py`, `studio/timeline.py`:**
+  - Added bounded lock-protected `(resolved_path, sha256)` cache (`_CHECK_CACHE`, `_CHECK_CACHE_LOCK`, `_CHECK_RUN_LOCK`) around `engines.run_check` in `_structural_findings()`.
+  - Caught `UnicodeDecodeError` in `_load_pending()`, `get_review()`, and `timeline.load()`.
+  - Added `_as_str_list()` so scalar `aliases`/`new_names` never split character-by-character; deduplicated stub targets case-insensitively against planned page drafts (`rel.casefold() in claimed`); detected duplicate IDs in `_select()` (422); canonicalized campaign name via `spine.canonical_name()` in `_idempotency_key()`; narrowed `except Exception` in `approve_items()` and `post_delete()` to wrap only `publication.publish()`.
+- **`studio/routers/lore.py`, `studio/loregen.py`, `studio/simdesign.py`:**
+  - `post_missing_pages` rejects `limit <= 0` and empty `targets: []` with 422 and runs a synchronous `FedOrRefused` preflight before queuing a job; capped `body.text` (`STYLE_TEXT_MAX`), `focus` (`FOCUS_MAX`), `hint` (`HINT_MAX`), and `count` (`1..NAME_COUNT_MAX`); caught `OSError` in `post_lore_obsidian` -> 409.
+  - Replaced greedy regex in `loregen._canon_findings()` with `_extract_json_value()` using `JSONDecoder.raw_decode` (filtering for finding objects / lists of objects so prose `[1]` citations are skipped); added untrusted-data framing to `simdesign._ETHOS`.
+- **`studio/routers/simulation.py`, `studio/proposals.py`, `studio/proposal_flows.py`, `studio/quests.py`, `studio/routers/quests.py`, `studio/routers/system.py`:**
+  - `post_create_state` re-checks `state_file.is_file()` and calls `ensure_publishable_409(name)` inside `campaign_lock_nowait`.
+  - Added `state.yaml` check (404) on `get_project`, mapped engine startup `RuntimeError` to 503 in `_projects_report`/`prepare_projects` and missing candidate state to 502, read `base_week` from `base_doc`, guarded non-dict factions and non-list/dict `why.py` JSON, added `StrictInt` + `ge=0` gates on week/population fields, and added `ProposalNotFound`/`ProposalInvalidId` so proposal and forecast discards return 404/422/409 accurately.
+  - `quests.set_status()` checks `expected_page_revision` before returning `noop`; `routers/quests.py` maps `PublicationError` to `publication_500`; `search_campaign()` caps per-file reads at `SEARCH_FILE_MAX_BYTES` (2 MiB).

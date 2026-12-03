@@ -38,17 +38,30 @@ def _root(d: pathlib.Path) -> pathlib.Path:
 
 
 def _bundle(name: str, forecast_id: str) -> pathlib.Path:
-    if (not forecast_id or not _ID_RE.fullmatch(forecast_id)
-            or ".." in forecast_id):
-        raise ForecastError(f"invalid forecast id: {forecast_id!r}")
+    if (not isinstance(forecast_id, str)
+            or not forecast_id
+            or not _ID_RE.fullmatch(forecast_id)
+            or ".." in forecast_id
+            or forecast_id.endswith(".staging")
+            or forecast_id != forecast_id.rstrip(" .")
+            or spine.windows_hostile_stem(pathlib.Path(forecast_id).stem)):
+        raise ForecastInvalidId(f"invalid forecast id: {forecast_id!r}")
     bdir = _root(spine.campaign_dir(name)) / forecast_id
     if not bdir.is_dir() or not (bdir / "manifest.yaml").is_file():
-        raise ForecastError(f"no such forecast: {forecast_id}")
+        raise ForecastNotFound(f"no such forecast: {forecast_id}")
     return bdir
 
 
 class ForecastError(Exception):
     pass
+
+
+class ForecastNotFound(ForecastError):
+    """Unknown forecast id — maps to 404."""
+
+
+class ForecastInvalidId(ForecastError):
+    """Malformed forecast id — maps to 422."""
 
 
 def create(name: str, *, base_week, weeks: list, run_record: dict) -> str:
@@ -94,7 +107,7 @@ def find_active(name: str) -> dict | None:
     if not root.is_dir():
         return None
     for bdir in sorted(root.iterdir(), reverse=True):
-        if not bdir.is_dir():
+        if not bdir.is_dir() or bdir.name.endswith(".staging"):
             continue
         m = _load_manifest(bdir)
         if m and m.get("status") == "active":
@@ -113,11 +126,19 @@ def load(name: str, forecast_id: str) -> dict:
     for fn in sorted(bdir.glob("week-*.yaml")):
         try:
             w = yaml.safe_load(fn.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError) as e:
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as e:
             raise ForecastError(f"forecast {forecast_id} is damaged: {e}")
         if isinstance(w, dict):
             weeks.append(w)
-    weeks.sort(key=lambda w: int(w.get("week") or 0))
+
+    def _week_key(w):
+        val = w.get("week")
+        try:
+            return int(val) if val is not None and not isinstance(val, bool) else 0
+        except (ValueError, TypeError):
+            return 0
+
+    weeks.sort(key=_week_key)
     return {"manifest": manifest, "weeks": weeks}
 
 

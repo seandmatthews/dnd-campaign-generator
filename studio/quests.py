@@ -392,6 +392,7 @@ def set_status(name: str, page: str, status: str,
     # with a newer revision and let publication accept a stale write over
     # an external edit
     try:
+        actual_revision = publication.file_revision(path)
         raw, base_revision, newline = _page_snapshot(path,
                                                      expected_page_revision)
         meta, body = _frontmatter_of(raw)
@@ -403,6 +404,11 @@ def set_status(name: str, page: str, status: str,
         raise QuestError(
             f"quest page {record['file']} could not be re-read ({e}) — "
             "fix the page, then flip the status again")
+    if expected_page_revision is not None \
+            and actual_revision != expected_page_revision:
+        raise QuestConflict(
+            f"quest page {record['file']} changed since you opened it — "
+            "reload and try again; nothing was written")
     meta = meta or {}
     if str(meta.get("status") or "").strip().lower() == status:
         return {"page": record["file"], "name": record["name"],

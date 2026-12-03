@@ -223,6 +223,9 @@ def _context_of(prev_line: str) -> str:
     return ""
 
 
+SEARCH_FILE_MAX_BYTES = 2 * 1024 * 1024  # cap per-file read during search
+
+
 @router.get("/api/campaign/{name}/search")
 def search_campaign(name: str, q: str):
     root = require_campaign(name)
@@ -234,7 +237,9 @@ def search_campaign(name: str, q: str):
     results = []
     for path, rel, kind in _search_files(root):
         try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            with path.open("rb") as fh:
+                raw = fh.read(SEARCH_FILE_MAX_BYTES)
+            lines = raw.decode("utf-8", errors="replace").splitlines()
         except OSError:
             continue  # an unreadable file is skipped, never a failed search
         prev = ""

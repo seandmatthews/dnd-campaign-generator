@@ -584,7 +584,7 @@ def test_accept_and_discard_refuse_unknown_proposal_ids(
     assert r.status_code == 404 and "no such proposal" in r.json()["error"]
     r = client.post(
         "/api/campaign/testvale/simulation/proposal/no-such-pid/discard")
-    assert r.status_code == 409
+    assert r.status_code == 404 and "no such proposal" in r.json()["error"]
     # a discarded proposal cannot be discarded twice
     job = _run_week(client, monkeypatch, tmp_spine_root)
     pid = job["result"]["proposal_id"]

@@ -47,7 +47,7 @@ def load(campaign_dir: Path) -> tuple[dict | list | None, list]:
         return None, []
     try:
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (yaml.YAMLError, OSError) as e:
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
         raise TimelineBadFile(f"lore/timeline.yaml does not parse: {e}")
     if isinstance(doc, list):
         return doc, doc

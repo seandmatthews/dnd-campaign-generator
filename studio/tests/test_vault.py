@@ -459,11 +459,9 @@ def test_missing_pages_job_refuses_with_no_dangling(client, tmp_spine_root,
     monkeypatch.setattr(llm_client, "complete",
                         lambda p, **k: calls.append(p) or "")
     r = client.post("/api/campaign/testvale/lore/pages/missing", json={})
-    assert r.status_code == 202
-    job = wait_for_job(client, r.json()["job_id"])
-    assert job["status"] == "error"
-    assert "no dangling" in job["error"]
-    assert calls == []  # refused before any model call
+    assert r.status_code == 422, r.text
+    assert "no dangling" in r.json()["error"]
+    assert calls == []  # refused synchronously before any model call or job
 
 
 def test_missing_pages_job_drops_off_target_drafts(tmp_spine_root,

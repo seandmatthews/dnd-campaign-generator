@@ -19,6 +19,7 @@ from routers.common import (
     campaign_lock_nowait,
     ensure_publishable_409,
     finalize_publication,
+    publication_500,
     require_campaign,
     store_errors,
 )
@@ -78,9 +79,14 @@ def patch_quest(name: str, page: str, body: QuestPatchBody):
                       not_found=_QUEST_NOT_FOUND), \
             campaign_lock_nowait(name, "updating the quest"):
         ensure_publishable_409(name)
-        result = quests.set_status(
-            name, page, body.status,
-            expected_page_revision=body.expected_page_revision)
+        try:
+            result = quests.set_status(
+                name, page, body.status,
+                expected_page_revision=body.expected_page_revision)
+        except publication.PublicationConflictError:
+            raise
+        except publication.PublicationError as e:
+            raise publication_500("quest update", e)
         if result.get("transaction"):
             result["snapshot"] = finalize_publication(
                 name, result["transaction"],

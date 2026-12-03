@@ -47,7 +47,7 @@ import simdesign
 import spine
 import yaml
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, StrictBool, field_validator
+from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator
 
 from routers.common import (
     blocked_by_line,
@@ -108,7 +108,7 @@ class ForecastBody(BaseModel):
     stages a projection the DM reads and discards — never canon, never
     occupying the pending-proposal slot. N× a week's API spend."""
     confirm: StrictBool
-    weeks: int = 2
+    weeks: StrictInt = 2
     _confirm_is_true = strict_confirm(
         "this runs a real forecast: it spends N weeks of API credits")
 
@@ -122,13 +122,13 @@ class ForecastBody(BaseModel):
 
 
 class WhyBody(BaseModel):
-    week: int
+    week: StrictInt = Field(..., ge=0)
     faction: str
 
 
 class CityBody(BaseModel):
     name: str
-    population: int | None = None
+    population: StrictInt | None = Field(default=None, ge=0)
 
 
 class PlaceBody(BaseModel):
@@ -137,7 +137,7 @@ class PlaceBody(BaseModel):
     the places list; `places` carries the rest."""
     name: str
     kind: str = "burg"
-    population: int | None = None
+    population: StrictInt | None = Field(default=None, ge=0)
     districts: list[str] = []
 
 
@@ -162,13 +162,13 @@ class SessionEffectBody(BaseModel):
     faction_id: str | None = None
     # int for project progress counters, text for everything else — the
     # engine's validator is the range/type authority
-    after: str | int
+    after: str | StrictInt
     reason: str
     id: str | None = None
     resource: str | None = None
     field: str | None = None
     expected_before: str | None = None
-    week: int | None = None
+    week: StrictInt | None = Field(default=None, ge=0)
     project_id: str | None = None
 
 
@@ -185,7 +185,7 @@ class SessionBody(BaseModel):
     stays optional and outside this path). Events are HISTORY ONLY (no
     mechanical effect); effects are the reviewed state changes."""
     source: str
-    week: int | None = None
+    week: StrictInt | None = Field(default=None, ge=0)
     events: list[SessionEventBody] = []
     effects: list[SessionEffectBody] = []
 
@@ -336,11 +336,18 @@ def post_create_state(name: str, body: CreateStateBody):
     doc["events"] = []
     doc["rumors"] = []
 
-    replaced = state_file.is_file()
-    # Lock across write+snapshot: a concurrent week job would copy its
-    # premise-derived state back over the new sandbox and lose the replace.
-    # Fast-fail — a blocked create reads as a hung page.
+    # Lock across existence check, publishable check, write, and snapshot so
+    # two concurrent creates cannot both pass `not state_file.is_file()` and
+    # overwrite each other, and an unresolved recovery conflict blocks writes.
     with campaign_lock_nowait(name, "creating the simulation sandbox"):
+        ensure_publishable_409(name)
+        replaced = state_file.is_file()
+        if replaced and not body.force:
+            raise HTTPException(
+                status_code=409,
+                detail="simulation/state.yaml already exists — replacing it "
+                       "would rewrite the sandbox's history, so this needs the "
+                       "force flag (git keeps the old state either way)")
         spine.write_state(name, doc)
         snap = canon.snapshot_result(
             name, f"campaign/{name}: simulation "
@@ -425,7 +432,8 @@ def get_simulation(name: str):
         "events": state.get("events") or [],
         "rumors": state.get("rumors") or [],
         "chronicles": spine.chronicles(name),
-        "views_available": [f.get("id") for f in factions],
+        "views_available": [f.get("id") for f in factions
+                            if isinstance(f, dict) and f.get("id")],
         "pending_proposal": (proposals.find_pending(name) or {}).get(
             "proposal_id"),
         "active_forecast": (forecasts.find_active(name) or {}).get(
@@ -441,7 +449,8 @@ def get_simulation(name: str):
 def get_view(name: str, faction_id: str):
     require_campaign(name)
     state = spine.load_state(name)
-    ids = [f.get("id") for f in (state.get("factions") or [])]
+    ids = [f.get("id") for f in (state.get("factions") or [])
+           if isinstance(f, dict)]
     if faction_id not in ids:
         raise HTTPException(status_code=404,
                             detail=f"unknown faction: {faction_id}")
@@ -771,10 +780,14 @@ def _projects_report(name: str) -> dict:
     """The engine's own --report: the DM project list with computed
     requirement/completion findings (one fast subprocess, no LLM, no lock —
     the same read-only pattern as views/why)."""
-    rc, lines = engines.run_py(
-        engines.AGENTIC_SIMULATOR, "src/projects.py", "--report",
-        "--state", str(spine.campaign_dir(name) / "simulation" / "state.yaml"),
-        timeout=60)
+    try:
+        rc, lines = engines.run_py(
+            engines.AGENTIC_SIMULATOR, "src/projects.py", "--report",
+            "--state", str(spine.campaign_dir(name) / "simulation" / "state.yaml"),
+            timeout=60)
+    except RuntimeError as e:
+        raise HTTPException(status_code=503,
+                            detail=f"engine failed to start: {e}")
     if rc != 0:
         raise HTTPException(
             status_code=502,
@@ -807,9 +820,14 @@ def get_project(name: str, project_id: str):
     """One project's detail plus its sourced event history — every event
     and completion this project id carries, newest last."""
     require_campaign(name)
+    if not (spine.campaign_dir(name) / "simulation" / "state.yaml").is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="no simulation/state.yaml in this campaign — create the "
+                   "sandbox first")
     report = _projects_report(name)
     project = next((p for p in (report.get("projects") or [])
-                    if p.get("id") == project_id), None)
+                    if isinstance(p, dict) and p.get("id") == project_id), None)
     if project is None:
         raise HTTPException(status_code=404,
                             detail=f"no such project: {project_id}")
@@ -863,11 +881,15 @@ def prepare_projects(name: str, body: ProjectPrepareBody):
 
         # the engine's --preview validates AND produces the candidate in one
         # run; rc 1 means the batch is refused whole (no partial edits)
-        rc, lines = engines.run_py(
-            engines.AGENTIC_SIMULATOR, "src/projects.py",
-            "--preview", str(changes_path),
-            "--state", str(copy_path),
-            "--out", str(tmp_dir / "preview.yaml"), timeout=60)
+        try:
+            rc, lines = engines.run_py(
+                engines.AGENTIC_SIMULATOR, "src/projects.py",
+                "--preview", str(changes_path),
+                "--state", str(copy_path),
+                "--out", str(tmp_dir / "preview.yaml"), timeout=60)
+        except RuntimeError as e:
+            raise HTTPException(status_code=503,
+                                detail=f"engine failed to start: {e}")
         if rc != 0:
             detail = " | ".join(lines[-5:]) or "no output"
             raise HTTPException(
@@ -879,9 +901,12 @@ def prepare_projects(name: str, body: ProjectPrepareBody):
         findings = preview.get("findings") or []
         candidate_doc = preview.get("state") or {}
         if not candidate_doc:
-            raise RuntimeError("the engine's preview carried no candidate "
-                               "state — nothing staged")
+            raise HTTPException(
+                status_code=502,
+                detail="the engine's preview carried no candidate state — "
+                       "nothing staged")
         candidate_text = spine.dump_yaml(candidate_doc)
+        base_doc = yaml.safe_load(state_text) or {}
 
         # the state the engine validated against must still be canon
         with campaign_lock_nowait(name, "staging the project proposal"):
@@ -890,7 +915,7 @@ def prepare_projects(name: str, body: ProjectPrepareBody):
                 what="these project changes")
             pid = proposals.create(
                 name, kind="project_changes",
-                base_week=spine.state_clock_week(candidate_doc),
+                base_week=spine.state_clock_week(base_doc),
                 proposed_week=spine.state_clock_week(candidate_doc),
                 base_revisions={"simulation/state.yaml": base_revision},
                 input_set_revisions={},
@@ -900,12 +925,11 @@ def prepare_projects(name: str, body: ProjectPrepareBody):
                 run_record={"kind": "project_changes",
                             "engine": "agentic-simulator/src/projects.py "
                                       "--preview"},
-                before_state=yaml.safe_load(state_text) or {})
+                before_state=base_doc)
     finally:
         import shutil
         shutil.rmtree(tmp_dir, ignore_errors=True)
-    diff = proposals.diff_states(yaml.safe_load(state_text) or {},
-                                 candidate_doc, [])
+    diff = proposals.diff_states(base_doc, candidate_doc, [])
     return {
         "proposal_id": pid, "status": "pending", "kind": "project_changes",
         "operations": len(norm_ops), "findings": list(findings),
@@ -1174,13 +1198,19 @@ def discard_forecast(name: str, fid: str):
     was never canon; the bundle stays on disk as a receipt. Discarded
     projections are never fed into future prompts."""
     require_campaign(name)
-    with campaign_lock_nowait(name, "discarding the forecast"), \
-            store_errors(conflict=(forecasts.ForecastError,)):
-        forecasts.set_status(
-            name, fid, "discarded",
-            decided_note="discarded by the DM after "
-                         "reading; nothing was ever "
-                         "canon")
+    with campaign_lock_nowait(name, "discarding the forecast"):
+        try:
+            forecasts.set_status(
+                name, fid, "discarded",
+                decided_note="discarded by the DM after "
+                             "reading; nothing was ever "
+                             "canon")
+        except forecasts.ForecastNotFound as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except forecasts.ForecastInvalidId as e:
+            raise HTTPException(status_code=422, detail=str(e))
+        except forecasts.ForecastError as e:
+            raise HTTPException(status_code=409, detail=str(e))
         return {"discarded": fid}
 
 
@@ -1201,7 +1231,8 @@ def post_why(name: str, body: WhyBody):
         raise HTTPException(status_code=404,
                             detail="no simulation/state.yaml in this campaign")
     state = spine.load_state(name)
-    ids = [f.get("id") for f in (state.get("factions") or [])]
+    ids = [f.get("id") for f in (state.get("factions") or [])
+           if isinstance(f, dict)]
     if body.faction not in ids:
         raise HTTPException(status_code=404,
                             detail=f"unknown faction: {body.faction}")
@@ -1238,5 +1269,12 @@ def post_why(name: str, body: WhyBody):
             status_code=502,
             detail="why engine returned non-JSON output"
                    + (f": {out[-200:]}" if out else ""))
-    lines_out = data if isinstance(data, list) else (data.get("lines") or [])
+    if isinstance(data, list):
+        lines_out = data
+    elif isinstance(data, dict):
+        lines_out = data.get("lines") or []
+    else:
+        raise HTTPException(
+            status_code=502,
+            detail=f"why engine returned unexpected JSON ({type(data).__name__})")
     return {"week": body.week, "faction": body.faction, "lines": lines_out}

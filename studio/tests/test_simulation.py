@@ -283,3 +283,118 @@ def test_create_state_long_city_name_matches_place_id(client, tmp_spine_root):
     state_place_ids = [p["id"] for p in spine.state_places(state)]
     assert expected_id in state_place_ids, state_place_ids
     assert state["factions"][0]["place"] == expected_id, state["factions"]
+
+
+def test_create_state_lock_and_simulation_error_mapping(
+        client, tmp_spine_root, monkeypatch):
+    """Ticket 81:
+    1. post_create_state checks state existence and ensure_publishable_409
+       inside the campaign lock.
+    2. GET /simulation/projects/{id} returns 404 when state.yaml is missing;
+       _projects_report maps engine startup RuntimeError to 503.
+    3. post_why returns 502 on non-dict/non-list JSON and tolerates non-dict
+       faction entries; week fields reject booleans and negative numbers.
+    4. discard_forecast and proposal discard return 404 on unknown id and 422
+       on invalid id.
+    """
+    import contextlib
+    import engines
+    import routers.simulation as rs
+    import spine
+    import yaml
+
+    # 1. Verify ensure_publishable_409 runs inside campaign_lock_nowait on
+    # post_create_state
+    lock_active = {"held": False}
+    pub_in_lock = []
+    real_lock = rs.campaign_lock_nowait
+    real_ep = rs.ensure_publishable_409
+
+    @contextlib.contextmanager
+    def tracked_lock(*a, **kw):
+        with real_lock(*a, **kw):
+            lock_active["held"] = True
+            try:
+                yield
+            finally:
+                lock_active["held"] = False
+
+    def tracked_ep(name):
+        pub_in_lock.append(lock_active["held"])
+        return real_ep(name)
+
+    monkeypatch.setattr(rs, "campaign_lock_nowait", tracked_lock)
+    monkeypatch.setattr(rs, "ensure_publishable_409", tracked_ep)
+
+    r_create = client.post(
+        "/api/campaign/testvale/simulation/state",
+        json={
+            "premise": "A river blockade.",
+            "force": True,
+            "city": {"name": "Provis"},
+            "factions": [
+                {"name": "Wardens", "goal": "Hold bridge"},
+                {"name": "Ferrymen", "goal": "Break toll"},
+            ],
+        },
+    )
+    assert r_create.status_code == 201, r_create.text
+    assert pub_in_lock == [True], pub_in_lock
+    monkeypatch.setattr(rs, "campaign_lock_nowait", real_lock)
+    monkeypatch.setattr(rs, "ensure_publishable_409", real_ep)
+
+    # 4. discard_forecast & proposal discard: 404 for unknown, 422 for invalid
+    assert client.post(
+        "/api/campaign/testvale/simulation/forecast/no-such-fid/discard"
+    ).status_code == 404
+    assert client.post(
+        "/api/campaign/testvale/simulation/forecast/bad.staging/discard"
+    ).status_code == 422
+    assert client.post(
+        "/api/campaign/testvale/simulation/proposal/no-such-pid/discard"
+    ).status_code == 404
+    assert client.post(
+        "/api/campaign/testvale/simulation/proposal/..bad/discard"
+    ).status_code == 422
+
+    # 3. StrictInt / ge=0 gates reject bools and negative weeks
+    assert client.post(
+        "/api/campaign/testvale/simulation/why",
+        json={"week": True, "faction": "wardens"},
+    ).status_code == 422
+    assert client.post(
+        "/api/campaign/testvale/simulation/why",
+        json={"week": -1, "faction": "wardens"},
+    ).status_code == 422
+    assert client.post(
+        "/api/campaign/testvale/simulation/session",
+        json={"source": "s1", "week": -2, "events": [], "effects": []},
+    ).status_code == 422
+
+    # post_why returns 502 on unexpected JSON scalar (e.g. "null" or "42")
+    monkeypatch.setattr(engines, "run_py", lambda *a, **kw: (0, ["42"]))
+    r_why = client.post(
+        "/api/campaign/testvale/simulation/why",
+        json={"week": 1, "faction": "wardens"},
+    )
+    assert r_why.status_code == 502, r_why.text
+
+    # Non-dict faction entries don't crash get_simulation / get_view
+    spath = tmp_spine_root / "testvale" / "simulation" / "state.yaml"
+    doc = yaml.safe_load(spath.read_text("utf-8"))
+    doc["factions"].append("stray-scalar")
+    spath.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    assert client.get("/api/campaign/testvale/simulation").status_code == 200
+
+    # 2. _projects_report maps engine startup RuntimeError to 503
+    def no_engine(*a, **kw):
+        raise RuntimeError("python executable missing")
+
+    monkeypatch.setattr(engines, "run_py", no_engine)
+    assert client.get(
+        "/api/campaign/testvale/simulation/projects/p1").status_code == 503
+
+    # Missing state.yaml on GET /simulation/projects/{id} -> 404 (not 502/503)
+    spath.unlink()
+    assert client.get(
+        "/api/campaign/testvale/simulation/projects/p1").status_code == 404
