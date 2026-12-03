@@ -1,6 +1,6 @@
 # 75 — Release builder, `setup-tools.py`, CI workflows, and repo hygiene fixes
 
-**Status:** proposed
+**Status:** completed (2026-12-03)
 **Priority:** P1 — full local release builds leak developer's private `llm.env` key into `CampaignStudio-app-*.zip`; `7zSD.sfx` has no SHA256 pin; `setup-tools.py` skips commit verification on retry; `release.yml` deletes assets before upload
 **Area:** `release/build_release.py`, `setup-tools.py`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `pyproject.toml`, `uv.lock`, `run-tests.py`, `dnd-mapping/worlds/candidates/`
 **Found by:** adversarial review 2026-12-02
@@ -40,8 +40,25 @@
 
 ## Acceptance criteria
 
-- [ ] `payload_plan()` never places `llm.env` into `app`, and `pack_app_zip()` produces a keyless zip even after a keyed local stage — pinned by `studio/tests/test_payload_plan.py::test_app_payload_never_carries_llm_env`
-- [ ] `build_release.py` verifies `7zSD.sfx` SHA256, skips `7zr.exe` in `--app-payload-only`, and excludes `verification/findings/` and campaign noise — pinned by `studio/tests/test_build_release.py::test_release_security_and_exclusions`
-- [ ] `setup-tools.py` re-verifies pinned commits even when `.git` already exists, verifies `SETTLE_REV`/`SHARP_PIN` in `--check`, and uses `--ignore-scripts` — pinned by `studio/tests/test_setup_tools.py::test_pinned_commit_verified_on_existing_clone`
-- [ ] `run-tests.py` auto-discovers `studio/tests/js/test_*.cjs` and lists skipped suites in the summary; `uv.lock` version matches `pyproject.toml` — pinned by `studio/tests/test_system.py::test_version_lock_and_test_discovery`
-- [ ] `ci.yml` defines `permissions: contents: read` and `release.yml` never deletes existing release assets prior to uploading replacements — verified directly in workflow files
+- [x] `payload_plan()` never places `llm.env` into `app`, and `pack_app_zip()` produces a keyless zip even after a keyed local stage — pinned by `studio/tests/test_payload_plan.py::test_app_payload_never_carries_llm_env`
+- [x] `build_release.py` verifies `7zSD.sfx` SHA256, skips `7zr.exe` in `--app-payload-only`, and excludes `verification/findings/` and campaign noise — pinned by `studio/tests/test_build_release.py::test_release_security_and_exclusions`
+- [x] `setup-tools.py` re-verifies pinned commits even when `.git` already exists, verifies `SETTLE_REV`/`SHARP_PIN` in `--check`, and uses `--ignore-scripts` — pinned by `studio/tests/test_setup_tools.py::test_pinned_commit_verified_on_existing_clone`
+- [x] `run-tests.py` auto-discovers `studio/tests/js/test_*.cjs` and lists skipped suites in the summary; `uv.lock` version matches `pyproject.toml` — pinned by `studio/tests/test_system.py::test_version_lock_and_test_discovery`
+- [x] `ci.yml` defines `permissions: contents: read` and `release.yml` never deletes existing release assets prior to uploading replacements — verified directly in workflow files
+
+## Implementation notes (2026-12-03)
+
+- **`release/build_release.py`:**
+  - Excluded live key files (`llm.env`, `llm.env.*` except `llm.env.example`) from `payload_plan()` unconditionally; updated `stage_files(root=None)` to resolve `STAGE` dynamically, `verify_payload_sets()` to assert keyless `app` and compare against `full - key_files`, and `verify_app_over_full()` to skip key files in `app_surface()`.
+  - Added `LZMA_SDK_PINS`, `SFX_RAW_SHA256`, and `SFX_PATCHED_SHA256` SHA256 pins verified in `ensure_cache(full=True)` on both cached reuse and fresh extraction; made `ensure_cache(full=False)` skip `7zr.exe` and all downloads in `--app-payload-only`.
+  - Replaced PowerShell `-like` string interpolation in `kill_parked_chains()` with `CS_KILL_TARGET` env var + literal case-insensitive `.IndexOf()`, scoped `verify_app_over_full` cleanup to `dest` (not `dest.parent`), set `CreateFileW.restype = ctypes.c_void_p` + `INVALID_HANDLE_VALUE` check in `verify_update()`.
+  - Tightened `IGNORE_BASE` to exclude `findings`, `raw`, `tests`, `.env`, `llm.env*`, `*.log`, `*.bak`, `*.tmp`, and added `_copy_campaign_tree()` filtering `--campaigns` through `export_campaign.excluded()`. Removed unused `socket` import and `stamp` variable for `ruff check`.
+- **`setup-tools.py`:**
+  - Re-verifies pinned commits (`FMG_REV` and `SETTLE_REV`) on every `fmg_apply()` / `settle_apply()` run even when `.git` already exists, removing untrusted fresh clones before exiting.
+  - Added `settle_freshness()` checking `SETTLE_REV` and `SHARP_PIN` in `STEPS`, switched `settle_apply()` to `doc.setdefault("dependencies", {})` and `npm install --ignore-scripts`, and made non-`--check` runs exit `1` on drifted checkouts instead of printing `[done]`.
+- **Workflows, version/dependency hygiene, `run-tests.py`, and full-tier fixes:**
+  - Added `permissions: contents: read`, Node 24, `httpx==0.28.1` test dep, and `verification/check.py release/build_release.py setup-tools.py run-tests.py` to `.github/workflows/ci.yml`.
+  - Split `.github/workflows/release.yml` into read-only `verify` (ruff + `run-tests.py`) and job-scoped `contents: write` `app-payload`, uploading the new asset with `--clobber` and updating the body BEFORE pruning stale `CampaignStudio-app-*` assets, and renamed `probe.7z` → `probe.zip`.
+  - Synced `uv.lock` and `studio/server.py` (`system.install_version()`) to `0.1.1`; moved `httpx` to dev deps across `pyproject.toml`, `uv.lock`, `studio/requirements.txt`, `studio/doctor.py`, and `studio/README.md`; removed tracked e2e artifact `dnd-mapping/worlds/candidates/world-uie2e9-e2e9.yaml` and its row in `index.md`.
+  - Refactored `run-tests.py` to auto-discover `studio/tests/js/test_*.cjs` without import-time output and list skipped suites in `=== summary ===`.
+  - Full-tier verification via `run-tests.py` also caught and fixed: preserving `manifest.json` in `publication._retry_snapshot()` when a recovered transaction has an unreceipted `idempotency_key` (restoring idempotent retry after crash recovery), updating 3 unit tests + 3 Playwright E2E specs + `llm_stub.py` for Tickets 81/82/83/85 behavior changes, and removing minor `ruff` F401/F841 hits in `verification/check.py` and `studio/tests/test_llm_config.py`.

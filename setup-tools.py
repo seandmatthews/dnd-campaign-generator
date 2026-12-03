@@ -46,6 +46,7 @@ import json
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -139,18 +140,36 @@ def fmg_done():
         and (d / "node_modules" / "vitest" / "vitest.mjs").is_file()
 
 
+def _clear_readonly_and_retry(func, path, exc_info):
+    """rmtree onerror for git-owned trees: pack files carry the read-only
+    attribute on Windows and os.unlink refuses them until cleared."""
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except FileNotFoundError:
+        pass
+
+
+def _rmtree_force(path):
+    if path.exists() or path.is_symlink():
+        shutil.rmtree(path, onerror=_clear_readonly_and_retry)
+
+
 def fmg_apply():
     d = TOOLS / "Fantasy-Map-Generator"
     if d.exists() and not (d / ".git").is_dir():
         print(f"  !! {d} exists but is not a git clone — move it aside first")
         sys.exit(1)
-    if not (d / ".git").is_dir():
+    fresh_clone = not (d / ".git").is_dir()
+    if fresh_clone:
         print(f"  cloning Fantasy-Map-Generator at tag {FMG_TAG} ...")
         _run(["git", "clone", "--depth", "1", "--branch", FMG_TAG, FMG_URL, str(d)])
-        # ticket 67: the tag is the human handle, the SHA is the pin — a
-        # tag moved server-side between the pin and this clone must stop
-        # setup, not seed a new machine with a different world.
-        _verify_pinned_commit(d)
+    # ticket 67 + 75: ALWAYS verify the pinned commit SHA — both on fresh
+    # clones and on existing clones (a failed prior clone or drifted checkout
+    # must never bypass verification on retry). Remove an untrusted fresh
+    # clone before exiting so it cannot linger on disk.
+    _verify_pinned_commit(d, expected=FMG_REV, label=f"tag {FMG_TAG}",
+                          remove_on_mismatch=fresh_clone)
     _apply_headless_patch(d)
     (d / "src" / "generators").mkdir(parents=True, exist_ok=True)
     shutil.copy2(PATCHES / "headless-export.test.ts",
@@ -220,15 +239,20 @@ def _checkout_commit(d):
     return None
 
 
-def _verify_pinned_commit(d):
-    """A fresh clone must sit at FMG_REV — the tag it was asked for may
-    have moved server-side (ticket 67). sys.exit(1) with the evidence when
-    it does not; returns the verified SHA."""
+def _verify_pinned_commit(d, expected=FMG_REV, label=f"tag {FMG_TAG}",
+                          remove_on_mismatch=False):
+    """A clone must sit at the exact pinned commit SHA — a tag may have moved
+    server-side or an existing clone may have drifted (tickets 67, 75).
+    Removes an untrusted fresh clone when remove_on_mismatch=True so a retry
+    cannot skip past it. sys.exit(1) with the evidence on mismatch."""
     head = _checkout_commit(d)
-    if head != FMG_REV:
+    if head != expected:
         print(f"  !! the clone is at commit {head or '<unresolvable>'}, "
-              f"not the pinned commit {FMG_REV} (tag {FMG_TAG}) — the tag "
-              "moved server-side; re-pin FMG_REV from the tag you trust")
+              f"not the pinned commit {expected} ({label}) — the tag "
+              "moved server-side or the checkout drifted; re-pin from "
+              "the commit you trust")
+        if remove_on_mismatch and d.exists():
+            _rmtree_force(d)
         sys.exit(1)
     return head
 
@@ -305,24 +329,51 @@ def settle_done():
         and (d / "node_modules" / "sharp" / "package.json").is_file()
 
 
+def settle_freshness(d):
+    """(drift_or_None, False) for a settlemaker tree whose marker files all
+    say done (ticket 75): verify both SETTLE_REV (when git/HEAD resolves)
+    and the installed sharp version against SHARP_PIN."""
+    head = _checkout_commit(d)
+    if head is not None and head != SETTLE_REV:
+        return (f"checkout is at commit {head[:12]}, not the pinned commit "
+                f"{SETTLE_REV[:12]} (settlemaker v3.0.1)"), False
+    try:
+        sharp_doc = json.loads(
+            (d / "node_modules" / "sharp" / "package.json")
+            .read_text(encoding="utf-8"))
+        sharp_ver = sharp_doc.get("version")
+    except (OSError, ValueError):
+        sharp_ver = None
+    if sharp_ver != SHARP_PIN:
+        return (f"installed sharp is {sharp_ver or '<unknown>'}, not pinned "
+                f"{SHARP_PIN}"), False
+    return None, False
+
+
 def settle_apply():
     d = TOOLS / "settlemaker"
     if d.exists() and not (d / ".git").is_dir():
         print(f"  !! {d} exists but is not a git clone — move it aside first")
         sys.exit(1)
-    if not (d / ".git").is_dir():
-        print(f"  cloning settlemaker (v3.0.1) ...")
+    fresh_clone = not (d / ".git").is_dir()
+    if fresh_clone:
+        print("  cloning settlemaker (v3.0.1) ...")
         _run(["git", "clone", SETTLE_URL, str(d)])
         _run(["git", "checkout", SETTLE_REV], cwd=d)
+    # ticket 75: always verify SETTLE_REV — on fresh clones and on retries
+    # over an existing clone (e.g. after a partial clone/checkout).
+    _verify_pinned_commit(d, expected=SETTLE_REV, label="settlemaker v3.0.1",
+                          remove_on_mismatch=fresh_clone)
     pkg = d / "package.json"
     doc = json.loads(pkg.read_text(encoding="utf-8"))
-    deps = doc.get("dependencies", {})
+    deps = doc.setdefault("dependencies", {})
     if deps.get("sharp") != SHARP_PIN:
         print(f"  pinning sharp to {SHARP_PIN} in settlemaker's package.json ...")
         deps["sharp"] = SHARP_PIN
         pkg.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     print("  npm install (this can take a few minutes) ...")
-    _run(["npm", "install", "--no-audit", "--no-fund"], cwd=d)
+    _run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund"],
+         cwd=d)
     print("  building dist/ with the bundled TypeScript ...")
     _run(["node", "node_modules/typescript/bin/tsc"], cwd=d)
 
@@ -331,7 +382,7 @@ STEPS = [
     ("Fantasy-Map-Generator (world gen)", "Fantasy-Map-Generator",
      fmg_done, fmg_apply, fmg_freshness),
     ("settlemaker (cities + rasterizer)", "settlemaker",
-     settle_done, settle_apply, None),
+     settle_done, settle_apply, settle_freshness),
 ]
 
 
@@ -383,12 +434,17 @@ def main(argv=None):
             # world while the provenance keeps claiming the pin.
             tag_drift, stale_runner = (freshness(tree) if freshness
                                        else (None, False))
+            drift_fix = (
+                f"git -C {tree} fetch origin && git -C {tree} checkout "
+                f"{SETTLE_REV} (or python setup-tools.py --force for sharp)"
+                if dirname == "settlemaker" else
+                f"git -C {tree} fetch origin && git -C {tree} checkout "
+                f"{FMG_REV} (tag {FMG_TAG})"
+            )
             if args.check:
                 if tag_drift:
                     print(f"[stale]    {label}: {tag_drift}")
-                    print(f"           fix: git -C {tree} fetch origin "
-                          f"&& git -C {tree} checkout {FMG_REV} "
-                          f"(tag {FMG_TAG})")
+                    print(f"           fix: {drift_fix}")
                 if stale_runner:
                     print(f"[stale]    {label}: the installed headless "
                           "runner does not match the tracked vendor-patches "
@@ -409,13 +465,17 @@ def main(argv=None):
                           "re-copied from vendor-patches/")
                 if tag_drift:
                     print(f"[drift]    {label}: {tag_drift}")
-                    print(f"           fix: git -C {tree} fetch origin "
-                          f"&& git -C {tree} checkout {FMG_REV} "
-                          f"(tag {FMG_TAG})")
-            print(f"[done]     {label}")
+                    print(f"           fix: {drift_fix}")
+                    if not args.force:
+                        # ticket 75: refuse drifted repos instead of printing
+                        # [done] and exiting 0.
+                        incomplete.append(label)
+                        continue
             if args.force and not args.check:
                 apply_step()
                 print(f"[refreshed] {label}")
+            else:
+                print(f"[done]     {label}")
             continue
         if args.check:
             print(f"[missing]  {label}")
@@ -431,6 +491,11 @@ def main(argv=None):
             return 1
         print("\nall tool trees ready")
         return 0
+
+    if incomplete:
+        print("\nrefused: drifted tool tree(s) — fix the checkout(s) above "
+              "before continuing")
+        return 1
 
     print("\nnext: python studio/doctor.py  (verifies every engine end to end)")
     return 0

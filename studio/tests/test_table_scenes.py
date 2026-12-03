@@ -103,8 +103,8 @@ def test_scenes_without_site_publishes_every_site(
 
 def test_scenes_site_cannot_smuggle_an_option_flag(
         client, tmp_spine_root, fake_companion, no_snapshot, monkeypatch):
-    """A crafted site starting with '-' must arrive as the argument of
-    --site, never as a flag of its own."""
+    """A crafted site starting with '-' is rejected at the route boundary
+    with 422 before subprocess.run is ever invoked (ticket 82)."""
     captured = {}
 
     def spy_run(cmd, **kw):
@@ -115,9 +115,8 @@ def test_scenes_site_cannot_smuggle_an_option_flag(
     monkeypatch.setattr(table_router.subprocess, "run", spy_run)
     r = client.post(f"{C}/testvale/table-setup/publish-scenes",
                     json={"site": "--force"})
-    assert r.status_code == 200 and r.json()["ok"] is True
-    assert "--site=--force" in captured["cmd"]
-    assert "--force" not in captured["cmd"]
+    assert r.status_code == 422
+    assert "cmd" not in captured
 
 
 def test_scenes_carries_the_refusal_verbatim_no_snapshot(

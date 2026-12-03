@@ -288,8 +288,8 @@ def test_sfx_only_on_a_fresh_cache_prints_no_warning(tmp_path, monkeypatch,
 def _warm_cache(tmp_path, monkeypatch):
     """A cache holding every artifact ensure_cache() wants: the four
     pinned downloads whose bytes match the (test-local) CHECKSUMS table,
-    the LZMA SDK package of the first fallback version, and an extracted
-    7zSD.sfx that already carries its asInvoker manifest."""
+    the pinned LZMA SDK package, and an extracted 7zSD.sfx that already
+    carries its asInvoker manifest and matches SFX_PATCHED_SHA256."""
     cache = tmp_path / "cache"
     cache.mkdir()
     monkeypatch.setattr(build_release, "CACHE", cache)
@@ -300,10 +300,18 @@ def _warm_cache(tmp_path, monkeypatch):
         pins[name] = (f"https://example.test/{name}",
                       hashlib.sha256(data).hexdigest())
     monkeypatch.setattr(build_release, "CHECKSUMS", pins)
-    (cache / f"lzma{build_release.LZMA_SDK_VERSIONS[0]}.7z") \
-        .write_bytes(b"sdk package")
+    sdk_name = f"lzma{build_release.LZMA_SDK_VERSIONS[0]}.7z"
+    sdk_bytes = b"sdk package"
+    (cache / sdk_name).write_bytes(sdk_bytes)
+    monkeypatch.setattr(build_release, "LZMA_SDK_PINS", {
+        sdk_name: (f"https://example.test/{sdk_name}",
+                   hashlib.sha256(sdk_bytes).hexdigest()),
+    })
     sfx = cache / "7zSD.sfx"
-    sfx.write_bytes(b"7zSD stub, manifest carries asInvoker")
+    sfx_bytes = b"7zSD stub, manifest carries asInvoker"
+    sfx.write_bytes(sfx_bytes)
+    monkeypatch.setattr(build_release, "SFX_PATCHED_SHA256",
+                        hashlib.sha256(sfx_bytes).hexdigest())
     return cache, sfx
 
 
@@ -418,3 +426,117 @@ def test_warm_cache_ensure_cache_itself_needs_no_network(tmp_path,
     assert sevenzr == cache / "7zr.exe"
     assert sfx_module == sfx
     assert node_zip == cache / f"node-{build_release.NODE_VERSION}-win-x64.zip"
+
+
+def test_release_security_and_exclusions(tmp_path, monkeypatch):
+    """Ticket 75 AC2 & AC5: 7zSD.sfx + LZMA SDK are SHA256-pinned,
+    --app-payload-only skips 7zr.exe with zero network calls, copy_tree /
+    _copy_campaign_tree strip verification/findings, raw, tests, secrets,
+    and campaign scratch, kill_parked_chains avoids PS injection, and
+    ci.yml / release.yml satisfy least-privilege and upload-before-delete."""
+    # 1. LZMA SDK + 7zSD.sfx pins are 64-hex SHA256s
+    assert build_release.LZMA_SDK_PINS
+    for url, sha in build_release.LZMA_SDK_PINS.values():
+        assert url.startswith("https://")
+        assert re.fullmatch(r"[0-9a-f]{64}", sha)
+    assert re.fullmatch(r"[0-9a-f]{64}", build_release.SFX_RAW_SHA256)
+    assert re.fullmatch(r"[0-9a-f]{64}", build_release.SFX_PATCHED_SHA256)
+
+    # 2. --app-payload-only skips 7zr.exe and never hits the network
+    empty_cache = tmp_path / "empty-cache"
+    empty_cache.mkdir()
+    monkeypatch.setattr(build_release, "CACHE", empty_cache)
+    _forbid_network(monkeypatch)
+    assert build_release.ensure_cache(full=False) == (None, None, None)
+    assert list(empty_cache.iterdir()) == []
+
+    # 3. Tampered cached 7zSD.sfx is rejected and re-extracted; bad extracted
+    #    bytes abort with SystemExit
+    t3 = tmp_path / "t3"
+    t3.mkdir()
+    cache, sfx = _warm_cache(t3, monkeypatch)
+    sfx.write_bytes(b"tampered stub")
+
+    def fake_extract_bad(cmd, **kw):
+        (cache / "7zSD.sfx").write_bytes(b"still wrong extracted bytes")
+        return None
+
+    monkeypatch.setattr(build_release, "run", fake_extract_bad)
+    with pytest.raises(SystemExit, match="SFX_RAW_SHA256"):
+        build_release.ensure_cache(full=True)
+    assert not sfx.exists()
+
+    # 4. IGNORE_BASE / copy_tree strips verification/findings, raw, tests,
+    #    .env, llm.env*, *.log, *.bak, *.tmp
+    src = tmp_path / "src_verif"
+    (src / "findings").mkdir(parents=True)
+    (src / "findings" / "private.md").write_text("secret prose")
+    (src / "tests").mkdir()
+    (src / "tests" / "test_x.py").write_text("pass")
+    (src / "raw").mkdir()
+    (src / "raw" / "world.map").write_text("map")
+    (src / "check.py").write_text("print('ok')")
+    (src / "debug.log").write_text("log")
+    (src / "notes.bak").write_text("bak")
+    (src / "scratch.tmp").write_text("tmp")
+    (src / "llm.env").write_text("KEY=1")
+    (src / ".env").write_text("KEY=2")
+    dst = tmp_path / "dst_verif"
+    build_release.copy_tree(src, dst)
+    copied = {p.relative_to(dst).as_posix()
+              for p in dst.rglob("*") if p.is_file()}
+    assert copied == {"check.py"}
+
+    # 5. _copy_campaign_tree honors export_campaign.excluded()
+    camp_src = tmp_path / "camp_src"
+    (camp_src / ".studio-transactions").mkdir(parents=True)
+    (camp_src / ".studio-transactions" / "tx.json").write_text("{}")
+    (camp_src / "simulation" / "forecasts").mkdir(parents=True)
+    (camp_src / "simulation" / "forecasts" / "f1.yaml").write_text("x: 1")
+    (camp_src / "simulation" / "state.yaml").write_text("week: 1\n")
+    (camp_src / "campaign.yaml").write_text("name: demo\n")
+    (camp_src / "llm.env").write_text("KEY=secret")
+    (camp_src / "scratch.tmp").write_text("tmp")
+    camp_dst = tmp_path / "camp_dst"
+    build_release._copy_campaign_tree(camp_src, camp_dst)
+    camp_files = {p.relative_to(camp_dst).as_posix()
+                  for p in camp_dst.rglob("*") if p.is_file()}
+    assert camp_files == {"campaign.yaml", "simulation/state.yaml"}
+
+    # 6. kill_parked_chains uses CS_KILL_TARGET env var, no PS injection
+    seen = []
+
+    def fake_subproc(cmd, **kw):
+        seen.append((cmd, kw.get("env", {})))
+
+    monkeypatch.setattr(build_release.subprocess, "run", fake_subproc)
+    tricky = r"C:\tmp\o'brien[1]*test"
+    build_release.kill_parked_chains(tricky)
+    assert len(seen) == 1
+    ps_cmd, env = seen[0]
+    assert tricky not in " ".join(ps_cmd)
+    assert env["CS_KILL_TARGET"] == tricky
+
+    # 7. verify_app_over_full does not kill dest.parent & CreateFileW sets restype
+    br_src = Path(build_release.__file__).read_text(encoding="utf-8")
+    assert "kill_parked_chains(dest.parent)" not in br_src
+    assert "CreateFileW.restype = ctypes.c_void_p" in br_src
+
+    # 8. Workflow files: ci.yml least-privilege + node 24; release.yml upload
+    #    before delete and job-scoped contents: write
+    ci_text = (PARENT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8")
+    assert re.search(r"(?m)^permissions:\s*\r?\n\s+contents:\s*read\b", ci_text)
+    assert "node-version: 24" in ci_text
+    assert "verification/check.py" in ci_text
+    assert "release/build_release.py" in ci_text
+    assert "setup-tools.py" in ci_text
+
+    rel_text = (PARENT / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8")
+    assert re.search(r"(?m)^permissions:\s*\r?\n\s+contents:\s*read\b", rel_text)
+    assert "probe.7z" not in rel_text and "probe.zip" in rel_text
+    upload_idx = rel_text.index("gh release upload")
+    delete_idx = rel_text.index("gh release delete-asset")
+    assert upload_idx < delete_idx, (
+        "release.yml must upload the replacement asset before deleting stale ones")

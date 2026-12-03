@@ -23,7 +23,7 @@ _spec.loader.exec_module(br)
 
 
 def test_plan_is_disjoint_and_total():
-    files = ["VERSION", "llm.env", "studio/server.py",
+    files = ["VERSION", "llm.env.example", "studio/server.py",
              "runtime/python/python.exe", "runtime/node/node.exe",
              "dnd-mapping/tools/fmg/index.html",
              "dnd-mapping/tools/settlemaker/node_modules/x/y.js",
@@ -38,9 +38,55 @@ def test_plan_is_disjoint_and_total():
                                "runtime/node/node.exe"}
     assert plan["tools"] == {"dnd-mapping/tools/fmg/index.html",
                              "dnd-mapping/tools/settlemaker/node_modules/x/y.js"}
-    assert plan["app"] == {"VERSION", "llm.env", "studio/server.py",
+    assert plan["app"] == {"VERSION", "llm.env.example", "studio/server.py",
                            "dnd-mapping/src/battlemap.py",
                            "campaign-data/campaigns/.locks/keep"}
+
+
+def test_app_payload_never_carries_llm_env(tmp_path, monkeypatch):
+    """Ticket 75 AC1: payload_plan() never places llm.env (or llm.env.*)
+    into app, and pack_app_zip() produces a keyless zip even after a keyed
+    local full stage."""
+    import zipfile
+
+    files = [
+        "VERSION",
+        "llm.env",
+        "llm.env.local",
+        "llm.env.example",
+        "studio/server.py",
+        "studio/llm.env",
+        "runtime/python/python.exe",
+    ]
+    plan = br.payload_plan(files)
+    assert "llm.env" not in plan["app"]
+    assert "llm.env.local" not in plan["app"]
+    assert "studio/llm.env" not in plan["app"]
+    assert all("llm.env" not in s for s in plan.values())
+    assert "llm.env.example" in plan["app"]
+
+    # Simulate a keyed local full stage (llm.env present at stage root) and
+    # verify pack_app_zip() omits llm.env while keeping llm.env.example.
+    stage = tmp_path / "stage"
+    dist = tmp_path / "dist"
+    (stage / "studio").mkdir(parents=True)
+    (stage / "VERSION").write_text(
+        "0.1.1+20261203120000+v0.2.0+atlas-0.7.1\n", encoding="ascii")
+    (stage / "llm.env").write_text(
+        "LLM_API_KEY=secret-do-not-ship\n", encoding="utf-8")
+    (stage / "llm.env.example").write_text(
+        "LLM_API_KEY=\n", encoding="utf-8")
+    (stage / "studio" / "server.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(br, "STAGE", stage)
+    monkeypatch.setattr(br, "DIST", dist)
+
+    out = br.pack_app_zip()
+    with zipfile.ZipFile(out) as z:
+        names = set(z.namelist())
+    assert "llm.env" not in names
+    assert "llm.env.example" in names
+    assert "VERSION" in names
+    assert "studio/server.py" in names
 
 
 def test_plan_prefix_traps():

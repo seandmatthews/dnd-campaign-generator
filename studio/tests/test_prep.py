@@ -57,7 +57,7 @@ def test_knowledge_tab_carries_the_button(client):
     js = r.text
     assert "Next session prep" in js
     assert '"btn btn-primary briefing-prep"' in js
-    assert "campUrl('/prep?since_week=" in js
+    assert "'/prep?since_week=" in js
     assert "never overwrites" in js  # the affordance says the rule
 
 

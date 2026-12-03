@@ -146,7 +146,7 @@ async def lifespan(_app: FastAPI):
                  "terminated %d active subprocess(es)", cancelled, killed)
 
 
-app = FastAPI(title="Campaign Studio", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Campaign Studio", version=system.install_version(), lifespan=lifespan)
 
 for r in (campaigns, system, maps, simulation, lore, review, knowledge, places, quests, sessions_router, table):
     app.include_router(r.router)

@@ -55,7 +55,6 @@ import hashlib
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -123,7 +122,18 @@ CHECKSUMS = {
 # The installer SFX module (bin/7zSD.sfx) ships in the LZMA SDK package
 # (the -extra packages stopped carrying it). Igor's minimal module extracts
 # to a TEMP dir and runs RunProgram from there — hence the install.cmd step.
-LZMA_SDK_VERSIONS = ["2603", "2501", "2409"]
+# Pinned by SHA256 (ticket 75): both the SDK archive and the extracted PE stub
+# are verified before reuse and after extraction (raw pre-manifest + patched
+# asInvoker bytes).
+LZMA_SDK_VERSION = "2603"
+LZMA_SDK_VERSIONS = [LZMA_SDK_VERSION]
+LZMA_SDK_PINS = {
+    f"lzma{LZMA_SDK_VERSION}.7z": (
+        f"https://www.7-zip.org/a/lzma{LZMA_SDK_VERSION}.7z",
+        "86c213f752520ab5325c310f50bef63ec344b56dd1c80b0246d06dc6cec953b2"),
+}
+SFX_RAW_SHA256 = "92194891840ce85cc528f44fd066a4acd708c75723e0721c10cb9850679c9ab9"
+SFX_PATCHED_SHA256 = "fd8c735fa64f6628954e55bdb4be79bb9e7323e753b1eb29c7610f34d2a19961"
 APP_VERSION = re.search(
     r'^version\s*=\s*"([^"]+)"', (REPO / "pyproject.toml").read_text(encoding="utf-8"), re.M
 ).group(1)
@@ -160,7 +170,13 @@ PORT_PAYLOAD = 8797
 STAMP_FMT = "%Y%m%d%H%M%S"
 
 # Never copied into the bundle, at any depth (name-based, per copy call).
-IGNORE_BASE = [".git", ".venv", "__pycache__", "*.pyc", ".pytest_cache"]
+# Ticket 75: also strip private prose findings, raw map saves, test suites,
+# stray .env / llm.env* credentials (llm.env.example is copied directly via
+# shutil.copy2, not copy_tree), and machine noise (*.log/*.bak/*.tmp).
+IGNORE_BASE = [
+    ".git", ".venv", "__pycache__", "*.pyc", ".pytest_cache",
+    "findings", "raw", "tests", ".env", "llm.env*", "*.log", "*.bak", "*.tmp",
+]
 
 # The tracked templates build_stage copies INTO the payload — the files a
 # --sfx-only rebuild's cached payload.7z can silently predate (ticket 68):
@@ -204,13 +220,23 @@ def stale_templates(payload):
 # and it cannot silently drop or double-count a file
 # (studio/tests/test_payload_plan.py pins the seam).
 
+def _is_key_file(rel):
+    """True for live LLM credential files (llm.env / llm.env.* except the
+    tracked llm.env.example template). Ticket 75: CampaignStudio-app-*.zip
+    must NEVER carry a key, even when packed from a keyed local full stage."""
+    name = str(rel).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name == "llm.env" or (
+        name.startswith("llm.env.") and name != "llm.env.example")
+
+
 def payload_plan(files):
     """Map file paths (either separator, normalized to /) to the payload
     that carries them: 'runtime', 'tools', or 'app'. Pure — ownership is
     by path prefix and nothing else, so a name cannot leak between packs
     (only the exact subtrees 'runtime/' and 'dnd-mapping/tools/' are
     theirs; 'dnd-mapping/toolbox' or a top-level file named 'runtime'
-    stays app)."""
+    stays app). Live key files (llm.env) are excluded unconditionally so
+    the distributable app payload is always keyless."""
     plan = {"runtime": set(), "tools": set(), "app": set()}
     for f in files:
         p = str(f).replace("\\", "/")
@@ -218,16 +244,20 @@ def payload_plan(files):
             plan["runtime"].add(p)
         elif p.startswith("dnd-mapping/tools/"):
             plan["tools"].add(p)
+        elif _is_key_file(p):
+            continue
         else:
             plan["app"].add(p)
     return plan
 
 
-def stage_files(root=STAGE):
+def stage_files(root=None):
     """Every FILE under the stage as a /-separated relative path, minus
     the names the pack strips with -xr! — exactly what a payload pack
     can carry, so the plan over these files is checkable against the
     packed archives."""
+    if root is None:
+        root = STAGE
     out = set()
     for p in Path(root).rglob("*"):
         if not p.is_file():
@@ -287,34 +317,41 @@ def download(url, dest, sha256=None):
 
 
 def ensure_cache(full=True):
+    if not full:
+        # ticket 75: --app-payload-only packs via stdlib zipfile — never
+        # touch the network or download rolling 7zr.exe in CI.
+        step("cache: skipped (--app-payload-only packs with stdlib zipfile)")
+        return None, None, None
     step("cache: python embeddable, get-pip, node, 7-zip sfx tools "
-         "(every artifact sha256-verified against CHECKSUMS, ticket 67)"
-         + ("" if full else " — app-payload mode needs 7zr only"))
+         "(every artifact sha256-verified against CHECKSUMS, ticket 67/75)")
     for name, (url, sha) in CHECKSUMS.items():
-        if not full and name != "7zr.exe":
-            continue
         download(url, CACHE / name, sha)
 
     sevenzr = CACHE / "7zr.exe"
-    if not full:
-        # the app payload is never an exe: no SFX module to extract
-        return sevenzr, None, None
     sdk = None
-    for ver in LZMA_SDK_VERSIONS:
-        try:
-            sdk = download(f"https://www.7-zip.org/a/lzma{ver}.7z",
-                           CACHE / f"lzma{ver}.7z")
-            break
-        except OSError:
-            continue
+    for sdk_name, (sdk_url, sdk_sha) in LZMA_SDK_PINS.items():
+        sdk = download(sdk_url, CACHE / sdk_name, sdk_sha)
+        break
     if sdk is None:
         raise SystemExit("could not download the LZMA SDK package (7zSD.sfx source)")
     sfx = CACHE / "7zSD.sfx"
+    if sfx.exists():
+        got = _sha256(sfx)
+        if got not in (SFX_PATCHED_SHA256, SFX_RAW_SHA256):
+            print("  cached  7zSD.sfx failed its sha256 check — re-extracting",
+                  flush=True)
+            sfx.unlink()
     if not sfx.exists():
         run([sevenzr, "e", f"-o{CACHE}", "-y", sdk, "bin/7zSD.sfx"],
             stdout=subprocess.DEVNULL)
-    if not sfx.exists():
-        raise SystemExit("7zSD.sfx did not extract from the LZMA SDK package")
+        if not sfx.exists():
+            raise SystemExit("7zSD.sfx did not extract from the LZMA SDK package")
+        got = _sha256(sfx)
+        if got != SFX_RAW_SHA256:
+            sfx.unlink(missing_ok=True)
+            raise SystemExit(
+                f"FAILED: extracted 7zSD.sfx sha256 ({got}) does not match "
+                f"pinned SFX_RAW_SHA256 ({SFX_RAW_SHA256})")
     if sfx.read_bytes().find(b"asInvoker") < 0:
         embed_as_invoker_manifest(sfx)
     return sevenzr, sfx, CACHE / f"node-{NODE_VERSION}-win-x64.zip"
@@ -339,19 +376,53 @@ def kill_parked_chains(tdir):
     install — outliving every kill of the server itself, invisible to
     port checks, and holding the directory against the next run's rmtree
     (WinError 32; poisoned three builds in a row). Kill any process whose
-    command line names this test dir. The querying powershell excludes
+    command line contains this exact test dir (passed via CS_KILL_TARGET
+    with literal case-insensitive substring match — never string-interpolated
+    into PowerShell -like, ticket 75). The querying powershell excludes
     itself by name; the builder's own command line never contains tdir."""
-    ps = ("Get-CimInstance Win32_Process | Where-Object "
-          "{ $_.CommandLine -like '*" + str(tdir) + "*' "
-          "-and $_.Name -ne 'powershell.exe' } | ForEach-Object "
-          "{ taskkill /F /T /PID $($_.ProcessId) 2>$null }")
+    target = str(tdir)
+    if not target:
+        return
+    ps = (
+        "$t = $env:CS_KILL_TARGET; "
+        "if (-not $t) { exit 0 }; "
+        "Get-CimInstance Win32_Process | Where-Object { "
+        "$_.CommandLine -and "
+        "$_.CommandLine.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 "
+        "-and $_.Name -ne 'powershell.exe' } | ForEach-Object { "
+        "taskkill /F /T /PID $($_.ProcessId) 2>$null }"
+    )
+    env = {**os.environ, "CS_KILL_TARGET": target}
     subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                   capture_output=True)
+                   env=env, capture_output=True)
 
 
 def copy_tree(src, dst, extra_ignores=()):
     shutil.copytree(src, dst,
                     ignore=shutil.ignore_patterns(*IGNORE_BASE, *extra_ignores))
+
+
+def _copy_campaign_tree(src, dst):
+    """Copy one campaign directory for --campaigns, filtering through
+    export_campaign.excluded() so transaction scratch, forecasts, logs,
+    .git, .obsidian, and stray llm.env* files never ride along (ticket 75)."""
+    studio_dir = str(REPO / "studio")
+    if studio_dir not in sys.path:
+        sys.path.insert(0, studio_dir)
+    import export_campaign
+    src = Path(src)
+    dst = Path(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+    for p in src.rglob("*"):
+        rel = p.relative_to(src).as_posix()
+        if export_campaign.excluded(rel):
+            continue
+        target = dst / rel
+        if p.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif p.is_file():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, target)
 
 
 def ensure_companion():
@@ -441,8 +512,8 @@ def build_stage(node_zip):
     if ARGS.campaigns:
         for camp in (REPO / "campaign-data" / "campaigns").iterdir():
             if camp.name != ".locks" and camp.is_dir():
-                copy_tree(camp,
-                          STAGE / "campaign-data" / "campaigns" / camp.name)
+                _copy_campaign_tree(
+                    camp, STAGE / "campaign-data" / "campaigns" / camp.name)
 
     py = None
     if ARGS.app_payload_only:
@@ -563,7 +634,7 @@ def smoke(port):
     step(f"smoke: boot the staged bundle on port {port}")
     py = STAGE / "runtime" / "python" / "python.exe"
     node = STAGE / "runtime" / "node" / "node.exe"
-    run([py, "-c", "import fastapi, uvicorn, yaml, httpx; print('python deps ok')"])
+    run([py, "-c", "import fastapi, uvicorn, yaml; print('python deps ok')"])
     run([node, "--version"])
     env = {**os.environ, "STUDIO_PORT": str(port), "STUDIO_NO_BROWSER": "1"}
     log = (WORK / "smoke.log").open("w")
@@ -614,7 +685,7 @@ def smoke(port):
             if camp.name != ".locks" and camp.is_dir():
                 dst = STAGE / "campaign-data" / "campaigns" / camp.name
                 shutil.rmtree(dst, ignore_errors=True)
-                copy_tree(camp, dst)
+                _copy_campaign_tree(camp, dst)
 
 
 def smoke_app():
@@ -680,7 +751,7 @@ def verify_app_over_full(sevenzr, port, app_path):
         # parked-chain lesson that poisoned three builds, 140a60e).
         kill_parked_chains(tdir)
         if os.environ.get("CS_TEST_HOME"):
-            kill_parked_chains(dest.parent)
+            kill_parked_chains(dest)
         kill_port(port)
         install_out.close()
     if not (dest / "VERSION").is_file():
@@ -703,6 +774,7 @@ def verify_app_over_full(sevenzr, port, app_path):
             # the plan's strip rules exclude it from the payload too.
             if rel.startswith("runtime/") \
                     or rel.startswith("dnd-mapping/tools/") \
+                    or _is_key_file(rel) \
                     or rel in (".install-complete", "install-log.txt") \
                     or rel.startswith("campaign-data/logs/") \
                     or any(part == "__pycache__" or part.endswith(".pyc")
@@ -872,6 +944,8 @@ def verify_payload_sets(sevenzr, packs, app_only):
         else:
             packed[kind] = list_payload_files(sevenzr, path)
     for kind, got in packed.items():
+        if kind == "app" and any(_is_key_file(p) for p in got):
+            raise SystemExit("FAILED: app payload carries a live llm.env key")
         want = plan[kind]
         if got != want:
             miss, extra = sorted(want - got)[:5], sorted(got - want)[:5]
@@ -882,13 +956,15 @@ def verify_payload_sets(sevenzr, packs, app_only):
     if not app_only:
         union = set().union(*packed.values())
         full = list_payload_files(sevenzr, WORK / "payload.7z")
-        if union != full:
-            miss, extra = sorted(union - full)[:5], sorted(full - union)[:5]
-            raise SystemExit(f"FAILED: payload.7z is not the union of the "
-                             f"three payloads (missing {miss}, extra "
-                             f"{extra})")
+        expected_union = {p for p in full if not _is_key_file(p)}
+        if union != expected_union:
+            miss = sorted(union - expected_union)[:5]
+            extra = sorted(expected_union - union)[:5]
+            raise SystemExit(f"FAILED: payload.7z (minus live llm.env) is not "
+                             f"the union of the three payloads (missing "
+                             f"{miss}, extra {extra})")
         print(f"  full payload.7z == union of the three "
-              f"({len(full)} files)")
+              f"({len(expected_union)} files)")
 
 
 AS_INVOKER_MANIFEST = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1164,7 +1240,19 @@ def verify_update(exe, sevenzr, port):
     aged.write_text("# aged by the verify to force the copy\n"
                     + aged.read_text(encoding="utf-8"), encoding="utf-8")
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    invalid_handle = ctypes.c_void_p(-1).value
     handle = k32.CreateFileW(str(aged), 0xC0000000, 0, None, 3, 0, None)
+    if handle in (None, 0, invalid_handle):
+        raise SystemExit(
+            f"FAILED: CreateFileW could not lock {aged} "
+            f"(winerror {ctypes.get_last_error()})")
     try:
         run_install_cmd()  # "Trying to start anyway" + a booting server
     finally:
@@ -1175,7 +1263,6 @@ def verify_update(exe, sevenzr, port):
     if not exits or exits[-1] < 8:
         raise SystemExit(f"FAILED: the forced lock did not fail the mirror "
                          f"(last robocopy exits {exits[-3:]})")
-    stamp = dest / ".install-complete"
     if stamp_line() == new_version:
         raise SystemExit("FAILED: a failed mirror wrote the completion stamp")
     # The frankeninstall trap: VERSION may already say the new payload (the

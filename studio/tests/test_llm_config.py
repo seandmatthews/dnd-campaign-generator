@@ -422,7 +422,6 @@ def test_stream_and_malformed_response_resilience(monkeypatch, tmp_path):
     """Ticket 76: mid-stream TimeoutError, HTML-200 JSONDecodeError,
     message: null, and empty providerRules: [] raise readable RuntimeError
     or return '' instead of raw crashes."""
-    import io
     import json
     import urllib.request
     import pytest

@@ -10,7 +10,7 @@
 import { test, expect } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { navTab, waitToast, setDesignDelay } from './helpers';
+import { navTab, confirmModal, waitToast, setDesignDelay } from './helpers';
 
 const DATA_ROOT = process.env.E2E_DATA_ROOT
   || join(require('node:os').tmpdir(), 'e2e-first-dm-data');
@@ -47,6 +47,7 @@ test('the shell: help, switcher isolation, design regenerate, obsidian card', as
   await designBlock.locator('.design-places').fill('Harnost');
   await setDesignDelay(page, 0);
   await designBlock.locator('.design-run').click();
+  await confirmModal(page, 'This costs real credits');
   await expect(page.locator('.sand-premise')).toHaveValue(/toll bridge burned/,
     { timeout: 60_000 });
 
@@ -55,6 +56,7 @@ test('the shell: help, switcher isolation, design regenerate, obsidian card', as
   // the form just like the first pass did
   await setDesignDelay(page, 3);
   await designBlock.locator('.design-regenerate').click();
+  await confirmModal(page, 'This costs real credits');
   await expect(page.locator('.queue-strip'))
     .toContainText('sim-design', { timeout: 15_000 });
   await expect(page.locator('.queue-strip')).toHaveCount(0,

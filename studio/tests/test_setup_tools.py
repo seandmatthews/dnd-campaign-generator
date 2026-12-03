@@ -50,7 +50,7 @@ def _fake_tools(root):
     (settle / "dist" / "index.js").write_text("", encoding="utf-8")
     (settle / "node_modules" / "sharp").mkdir(parents=True)
     (settle / "node_modules" / "sharp" / "package.json").write_text(
-        "{}", encoding="utf-8")
+        json.dumps({"version": setup_tools.SHARP_PIN}), encoding="utf-8")
     return tools
 
 
@@ -259,8 +259,10 @@ def test_check_passes_when_head_is_the_pinned_commit(
     (tools / "Fantasy-Map-Generator" / "package.json").write_text(
         json.dumps({"version": "9.9.9"}), encoding="utf-8")
     monkeypatch.setattr(setup_tools, "TOOLS", tools)
-    monkeypatch.setattr(setup_tools, "_checkout_commit",
-                        lambda d: setup_tools.FMG_REV)
+    monkeypatch.setattr(
+        setup_tools, "_checkout_commit",
+        lambda d: (setup_tools.FMG_REV if d.name == "Fantasy-Map-Generator"
+                   else setup_tools.SETTLE_REV))
     assert setup_tools.main(["--check"]) == 0
     assert "[done]" in capsys.readouterr().out
 
@@ -288,3 +290,68 @@ def test_fresh_clone_refuses_a_moved_tag(tmp_path, monkeypatch, capsys):
         setup_tools.fmg_apply()
     out = capsys.readouterr().out
     assert setup_tools.FMG_REV in out and "moved server-side" in out
+    # ticket 75: untrusted fresh clone must be cleaned up, not left on disk
+    assert not target.exists()
+
+
+def test_pinned_commit_verified_on_existing_clone(tmp_path, monkeypatch, capsys):
+    """Ticket 75 AC3: fmg_apply() and settle_apply() re-verify pinned commits
+    even when .git already exists, --check catches SETTLE_REV and SHARP_PIN
+    drift, normal mode refuses drifted checkouts with exit 1, and
+    settle_apply() uses --ignore-scripts + setdefault('dependencies', {})."""
+    # 1. Existing FMG clone at wrong commit is refused by fmg_apply()
+    tools = tmp_path / "t1"
+    fmg = tools / "Fantasy-Map-Generator"
+    _git_init_at_commit(fmg)
+    monkeypatch.setattr(setup_tools, "TOOLS", tools)
+    ran = []
+    monkeypatch.setattr(setup_tools, "_run", lambda cmd, *a, **k: ran.append(cmd) or (0, ""))
+    with pytest.raises(SystemExit):
+        setup_tools.fmg_apply()
+    assert ran == [], "must refuse drifted existing clone before patching or npm install"
+
+    # 2. Existing settlemaker clone at wrong commit is refused by settle_apply()
+    settle = tools / "settlemaker"
+    _git_init_at_commit(settle)
+    (settle / "package.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        setup_tools.settle_apply()
+    assert ran == []
+
+    # 3. Valid existing settlemaker clone with missing "dependencies" key gets
+    #    sharp pinned via setdefault and runs npm install --ignore-scripts
+    monkeypatch.setattr(setup_tools, "_checkout_commit",
+                        lambda d: setup_tools.SETTLE_REV)
+    setup_tools.settle_apply()
+    pkg = json.loads((settle / "package.json").read_text(encoding="utf-8"))
+    assert pkg["dependencies"]["sharp"] == setup_tools.SHARP_PIN
+    npm_cmds = [c for c in ran if c and c[0] == "npm"]
+    assert npm_cmds and "--ignore-scripts" in npm_cmds[0]
+
+    # 4. --check catches settlemaker SETTLE_REV drift AND SHARP_PIN mismatch
+    tools2 = _fake_tools(tmp_path / "t2")
+    monkeypatch.setattr(setup_tools, "TOOLS", tools2)
+    monkeypatch.setattr(
+        setup_tools, "_checkout_commit",
+        lambda d: (setup_tools.FMG_REV if d.name == "Fantasy-Map-Generator"
+                   else "deadbeef" * 5))
+    assert setup_tools.main(["--check"]) == 1
+    out = capsys.readouterr().out
+    assert "[stale]" in out and "settlemaker" in out
+    assert setup_tools.SETTLE_REV[:12] in out
+
+    # Normal (non---check) run refuses drifted checkout with exit 1 (not 0)
+    assert setup_tools.main([]) == 1
+    out = capsys.readouterr().out
+    assert "[drift]" in out and "refused" in out
+
+    # Wrong sharp version in settlemaker fails --check
+    monkeypatch.setattr(
+        setup_tools, "_checkout_commit",
+        lambda d: (setup_tools.FMG_REV if d.name == "Fantasy-Map-Generator"
+                   else setup_tools.SETTLE_REV))
+    (tools2 / "settlemaker" / "node_modules" / "sharp" / "package.json").write_text(
+        json.dumps({"version": "0.34.0"}), encoding="utf-8")
+    assert setup_tools.main(["--check"]) == 1
+    out = capsys.readouterr().out
+    assert "[stale]" in out and "0.34.0" in out and setup_tools.SHARP_PIN in out

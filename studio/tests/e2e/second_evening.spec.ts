@@ -98,6 +98,7 @@ test('second evening: places, quests, missing pages, rumors, facts, sessions, go
   await designBlock.locator('.design-places').fill('Harnost');
   await setDesignDelay(page, 0);
   await designBlock.locator('.design-run').click();
+  await confirmModal(page, 'This costs real credits');
   await expect(page.locator('.sand-premise')).toHaveValue(/toll bridge burned/,
     { timeout: 60_000 });
   const cityIn = page.locator('.sand-city');

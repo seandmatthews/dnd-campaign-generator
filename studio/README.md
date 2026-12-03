@@ -23,7 +23,7 @@ point at them, not conjure them.
   `winget install Python.Python.3.12` or
   [python.org/downloads](https://www.python.org/downloads/)).
 - Python packages: `pip install -r studio/requirements.txt`
-  (fastapi, uvicorn, pyyaml, httpx). If you use
+  (fastapi, uvicorn, pyyaml). If you use
   [uv](https://docs.astral.sh/uv), skip this: `uv run python studio/run.py`
   creates the environment and installs the locked packages by itself.
 - Node 18+, for the map engines (npm comes with it; the tool install is

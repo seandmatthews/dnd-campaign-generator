@@ -705,8 +705,17 @@ def _retry_snapshot(name: str, tx_dir: Path, manifest: dict, out: dict) -> None:
     manifest["snapshot"] = snap
     _write_json(tx_dir / "manifest.json", manifest)
     if snap["state"] in SNAPSHOT_OK_STATES:
-        _prune(tx_dir)
-        out["pruned"].append(manifest.get("transaction"))
+        key = manifest.get("idempotency_key")
+        if key and receipt(name, key) is None:
+            # Crash happened before the caller wrote its receipt: keep
+            # manifest.json so transaction_for_key() still finds this
+            # recovered transaction on retry and completes bookkeeping;
+            # drop the staged image payloads now that the snapshot landed.
+            for sub in ("before", "after"):
+                shutil.rmtree(tx_dir / sub, ignore_errors=True)
+        else:
+            _prune(tx_dir)
+            out["pruned"].append(manifest.get("transaction"))
 
 
 def resolve(name: str, tx_id: str, resolution: str) -> dict:

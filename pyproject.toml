@@ -8,7 +8,6 @@ dependencies = [
     "fastapi>=0.141",
     "uvicorn>=0.53",
     "pyyaml>=6.0.3",
-    "httpx>=0.28",
 ]
 
 # No [build-system] on purpose: the studio is an application tree, not an
@@ -23,7 +22,10 @@ dependencies = [
 # the maintainer tests against; keep the two in sync.
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "httpx>=0.28",
+]
 
 [tool.ruff.lint]
 # The CI lint gate is the runtime-crash class (its step name says so):

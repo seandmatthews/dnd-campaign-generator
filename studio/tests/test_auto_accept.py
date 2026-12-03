@@ -275,6 +275,13 @@ def test_auto_accept_full_ladder_within_the_job_budget(
 
 
 def test_lore_missing_pages_auto_accept(tmp_spine_root, client, monkeypatch):
+    # Ticket 81 pre-check: /lore/pages/missing refuses when there are no
+    # dangling wiki-links, so seed one dangling link before requesting pages.
+    ent = tmp_spine_root / "testvale" / "lore" / "entities"
+    ent.mkdir(parents=True, exist_ok=True)
+    (ent / "Seed.md").write_text(
+        "---\nkind: place\n---\n\nSee [[The Vane Rerouted]].\n",
+        encoding="utf-8")
     page_doc = {"entries": [dict(PENDING_DOC["entries"][0], page={
         "kind": "place", "aliases": []}), ],
         "created": PENDING_DOC["created"], "mode": "missing-pages"}

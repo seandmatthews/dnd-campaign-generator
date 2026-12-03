@@ -48,7 +48,7 @@ import spine
 STUDIO_DIR = Path(__file__).resolve().parent
 PARENT = STUDIO_DIR.parent
 
-STUDIO_MODULES = ["fastapi", "uvicorn", "yaml", "httpx"]
+STUDIO_MODULES = ["fastapi", "uvicorn", "yaml"]
 API_URL = "https://api.z.ai/api/coding/paas/v4/chat/completions"
 PROBE_MODEL = "glm-5.3-flash"
 PROBE_TIMEOUT_S = 15

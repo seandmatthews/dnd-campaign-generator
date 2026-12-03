@@ -23,9 +23,10 @@ ROOT = Path(__file__).resolve().parent
 
 # The fast tier. verification/tests is a zero-dependency direct-run script
 # (no test_ functions for pytest to collect), so it runs via its documented
-# runner: python verification/tests/test_check.py. The JS suite is skipped
-# (with a note) when node is not installed.
-FAST_SUITES = [
+# runner: python verification/tests/test_check.py. JS unit suites under
+# studio/tests/js/test_*.cjs are auto-discovered at run time (ticket 75) and
+# any skipped suite is surfaced in the summary table.
+BASE_FAST_SUITES = [
     ("agentic-simulator",
      [sys.executable, "-m", "pytest", "agentic-simulator/tests", "-q"]),
     ("verification", [sys.executable, "verification/tests/test_check.py"]),
@@ -36,102 +37,6 @@ FAST_SUITES = [
      [sys.executable, "dnd-mapping/tests/test_uvtt_contract.py"]),
     ("studio", [sys.executable, "-m", "pytest", "studio/tests", "-q"]),
 ]
-
-_node = shutil.which("node")
-if _node:
-    FAST_SUITES.append(
-        ("studio-js", [_node, "studio/tests/js/test_esc.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-logtail", [_node, "studio/tests/js/test_logtail.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-handoff", [_node, "studio/tests/js/test_handoff.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-fact-prefill", [_node,
-                                    "studio/tests/js/test_fact_prefill.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-sessions", [_node,
-                                "studio/tests/js/test_sessions_prepare.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-staging", [_node,
-                               "studio/tests/js/test_sessions_staging.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-durations", [_node,
-                                 "studio/tests/js/test_durations.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-run-timeouts", [_node,
-                                    "studio/tests/js/test_run_timeouts.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-world", [_node,
-                             "studio/tests/js/test_world_tab.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-review-order", [_node,
-                                    "studio/tests/js/test_review_order.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-review-statblock", [_node,
-                                        "studio/tests/js/test_review_statblock.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-sessions-tab", [_node,
-                                    "studio/tests/js/test_sessions_tab.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-banners", [_node,
-                               "studio/tests/js/test_core_banners.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-toast", [_node,
-                             "studio/tests/js/test_sim_toast.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-design", [_node,
-                              "studio/tests/js/test_design_feedback.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-design-restore", [_node,
-                                      "studio/tests/js/test_design_restore.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-maps-seed", [_node,
-                                 "studio/tests/js/test_maps_seed.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-maps-burg-form", [_node,
-                                      "studio/tests/js/test_maps_burg_form.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-prep", [_node,
-                            "studio/tests/js/test_prep_feedback.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-api-timeout", [_node,
-                                   "studio/tests/js/test_api_timeout.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-log-clean", [_node,
-                                 "studio/tests/js/test_maps_log_clean.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-copy-claims", [_node,
-                                   "studio/tests/js/test_copy_claims.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-failure-honesty",
-         [_node, "studio/tests/js/test_failure_honesty.cjs"]))
-    FAST_SUITES.append(
-        ("studio-js-campaign-select-order",
-         [_node, "studio/tests/js/test_campaign_select_order.cjs"]))
-    # Browser E2E (ticket 36): the first-DM pass against a real server +
-    # stub LLM provider, via the local @playwright/test install. Skipped
-    # with a note until `npm install` has run in studio/tests/e2e (and
-    # `npx playwright install chromium` fetched the browser).
-    _E2E_DIR = ROOT / "studio" / "tests" / "e2e"
-    _E2E_CLI = _E2E_DIR / "node_modules" / "@playwright" / "test" / "cli.js"
-    if _E2E_CLI.is_file():
-        FAST_SUITES.append(
-            ("studio-e2e",
-             [_node, str(_E2E_CLI.relative_to(ROOT)), "test",
-              "--config=studio/tests/e2e/playwright.config.ts"]))
-    else:
-        print("note: studio-e2e skipped — studio/tests/e2e has "
-              "no node_modules (run: cd studio/tests/e2e && npm install "
-              "&& npx playwright install chromium)")
-else:
-    print("note: node not found — skipping the studio-js (esc/logtail/"
-          "handoff/fact-prefill/sessions/staging/durations/run-timeouts/"
-          "world/sessions-tab/banners/"
-          "toast/design/design-restore/maps-seed/maps-burg-form/prep/"
-          "api-timeout/"
-          "log-clean/copy-claims/failure-honesty/campaign-select-order) "
-          "and the "
-          "studio-e2e suites (first_dm + second_evening)")
 
 # The integration tier: real engines behind studio/engines.py's wrappers.
 # -m integration overrides the studio/pytest.ini addopts (-m "not integration").
@@ -150,6 +55,71 @@ INTEGRATION_NEEDS = [
 ]
 
 
+def discover_js_suites(node, root=ROOT):
+    """Auto-discover every studio/tests/js/test_*.cjs file (sorted) so newly
+    added JS tests are always picked up by run-tests.py (ticket 75)."""
+    js_dir = Path(root) / "studio" / "tests" / "js"
+    suites = []
+    if not js_dir.is_dir():
+        return suites
+    for path in sorted(js_dir.glob("test_*.cjs")):
+        slug = path.stem
+        if slug.startswith("test_"):
+            slug = slug[len("test_"):]
+        name = "studio-js-" + slug.replace("_", "-")
+        rel = path.relative_to(root).as_posix()
+        suites.append((name, [node, rel]))
+    return suites
+
+
+def build_suite_plan(all_tiers=False, node=..., root=ROOT,
+                     integration_needs=None):
+    """Return (suites, skipped, tier_label) without side effects or printing
+    at import time."""
+    if node is ...:
+        node = shutil.which("node")
+    root = Path(root)
+    suites = list(BASE_FAST_SUITES)
+    skipped = []
+    if node:
+        suites.extend(discover_js_suites(node, root=root))
+        e2e_cli = (root / "studio" / "tests" / "e2e" / "node_modules"
+                   / "@playwright" / "test" / "cli.js")
+        if e2e_cli.is_file():
+            suites.append(
+                ("studio-e2e",
+                 [node, e2e_cli.relative_to(root).as_posix(), "test",
+                  "--config=studio/tests/e2e/playwright.config.ts"]))
+        else:
+            skipped.append((
+                "studio-e2e",
+                "studio/tests/e2e has no node_modules "
+                "(run: cd studio/tests/e2e && npm install "
+                "&& npx playwright install chromium)"))
+    else:
+        skipped.append(("studio-js", "node not found on PATH"))
+        skipped.append(("studio-e2e", "node not found on PATH"))
+
+    tier = "fast"
+    if all_tiers:
+        needs = INTEGRATION_NEEDS if integration_needs is None else integration_needs
+        missing = [p for p in needs if not Path(p).exists()]
+        if missing:
+            skipped.append((
+                "integration",
+                "missing gitignored prerequisites: "
+                + ", ".join(str(p) for p in missing)))
+        else:
+            suites.append(INTEGRATION)
+            tier = "fast + integration"
+    return suites, skipped, tier
+
+
+# Keep FAST_SUITES exported for any callers/tests that inspect it, populated
+# cleanly without printing at import time.
+FAST_SUITES, _IMPORT_SKIPPED, _ = build_suite_plan(all_tiers=False)
+
+
 def run_suite(name, cmd):
     print(f"\n=== {name} ===  ({' '.join(cmd)})", flush=True)
     start = time.monotonic()
@@ -161,39 +131,36 @@ def run_suite(name, cmd):
     return name, ok, secs
 
 
-def main():
-    args = sys.argv[1:]
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
     all_tiers = "--all" in args
     unknown = [a for a in args if a != "--all"]
     if unknown:
         print(f"usage: python run-tests.py [--all]  (unknown args: {unknown})")
         return 2
 
-    suites = list(FAST_SUITES)
-    tier = "fast"
-    if all_tiers:
-        missing = [p for p in INTEGRATION_NEEDS if not p.exists()]
-        if missing:
-            print("note: skipping the integration tier — missing (gitignored) "
-                  "prerequisites:\n  " + "\n  ".join(str(p) for p in missing)
-                  + "\n  the tier runs on the machines that have them; see "
-                    "studio/tests/test_integration.py")
-        else:
-            suites.append(INTEGRATION)
-            tier = "fast + integration"
-    print(f"run-tests.py: {len(suites)} suite(s), {tier} tier, root {ROOT}")
+    suites, skipped, tier = build_suite_plan(all_tiers=all_tiers)
+    print(f"run-tests.py: {len(suites)} suite(s), {len(skipped)} skipped, "
+          f"{tier} tier, root {ROOT}")
 
     results = [run_suite(name, cmd) for name, cmd in suites]
 
-    width = max(len(name) for name, _, _ in results)
+    all_names = [name for name, _, _ in results] + [name for name, _ in skipped]
+    width = max((len(n) for n in all_names), default=10)
     print("\n=== summary ===")
     for name, ok, secs in results:
         print(f"  {name:<{width}}  {'PASS' if ok else 'FAIL'}  {secs:6.1f}s")
+    for name, reason in skipped:
+        print(f"  {name:<{width}}  SKIP  ({reason})")
     failed = [name for name, ok, _ in results if not ok]
     if failed:
         print(f"FAILED suites: {', '.join(failed)}")
         return 1
-    print("all suites passed")
+    if skipped:
+        print(f"all {len(results)} run suite(s) passed "
+              f"({len(skipped)} skipped)")
+    else:
+        print("all suites passed")
     return 0
 
 

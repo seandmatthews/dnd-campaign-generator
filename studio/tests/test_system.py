@@ -196,3 +196,78 @@ def test_doctor_cache_atomic_and_version_bom(client, isolated_week_flag,
     r = client.get("/api/health")
     assert r.status_code == 200
     assert r.json()["version"] == "0.1.1+bom-build"
+
+
+def test_version_lock_and_test_discovery(tmp_path, monkeypatch, capsys):
+    """Ticket 75 AC4: uv.lock and server.app.version stay in sync with
+    pyproject.toml, httpx is dev-only, run-tests.py auto-discovers
+    studio/tests/js/test_*.cjs and lists skipped suites in the summary,
+    and leaked e2e world artifact is removed."""
+    import importlib.util
+    import server
+
+    repo = Path(__file__).resolve().parents[2]
+    pyproj = (repo / "pyproject.toml").read_text(encoding="utf-8")
+    ver = re.search(r'^version\s*=\s*"([^"]+)"', pyproj, re.M).group(1)
+
+    # uv.lock campaign-studio block matches pyproject.toml version
+    lock = (repo / "uv.lock").read_text(encoding="utf-8")
+    m = re.search(
+        r'\[\[package\]\]\s+name\s*=\s*"campaign-studio"\s+version\s*=\s*"([^"]+)"',
+        lock)
+    assert m, "campaign-studio package missing from uv.lock"
+    assert m.group(1) == ver
+
+    # server.py FastAPI app version is not stale hardcoded 0.1.0
+    assert server.app.version != "0.1.0"
+
+    # httpx is moved to dev deps (not runtime dependencies / studio/requirements.txt)
+    deps_block = re.search(r'(?ms)^dependencies\s*=\s*\[(.*?)\]', pyproj).group(1)
+    dev_block = re.search(r'(?ms)^\[dependency-groups\](.*?)^\[', pyproj).group(1)
+    assert "httpx" not in deps_block
+    assert "httpx" in dev_block
+    reqs = (repo / "studio" / "requirements.txt").read_text(encoding="utf-8")
+    assert "httpx" not in reqs
+
+    # Leaked synthetic e2e artifact removed
+    assert not (repo / "dnd-mapping" / "worlds" / "candidates"
+                / "world-uie2e9-e2e9.yaml").exists()
+
+    # run-tests.py auto-discovers studio/tests/js/test_*.cjs and reports skips
+    # in === summary === without printing skip notes at import time
+    spec = importlib.util.spec_from_file_location(
+        "run_tests_mod", repo / "run-tests.py")
+    rt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rt)
+    assert capsys.readouterr().out == "", "import must not print skip notes"
+
+    actual_js = sorted((repo / "studio" / "tests" / "js").glob("test_*.cjs"))
+    discovered = rt.discover_js_suites("node", root=repo)
+    assert len(discovered) == len(actual_js)
+    assert [cmd[1] for _, cmd in discovered] == [
+        p.relative_to(repo).as_posix() for p in actual_js
+    ]
+
+    # Dynamic discovery picks up a brand-new test_*.cjs file automatically
+    fake_root = tmp_path / "repo"
+    (fake_root / "studio" / "tests" / "js").mkdir(parents=True)
+    (fake_root / "studio" / "tests" / "js" / "test_brand_new.cjs").write_text(
+        "", encoding="utf-8")
+    suites, skipped, _ = rt.build_suite_plan(
+        all_tiers=False, node="node", root=fake_root)
+    assert any(name == "studio-js-brand-new" for name, _ in suites)
+    assert any(name == "studio-e2e" for name, _ in skipped)
+
+    # Summary prints skipped suites
+    monkeypatch.setattr(
+        rt, "build_suite_plan",
+        lambda all_tiers=False: (
+            [("demo", ["true"])],
+            [("studio-e2e", "no node_modules")],
+            "fast",
+        ))
+    monkeypatch.setattr(rt, "run_suite", lambda name, cmd: (name, True, 0.1))
+    assert rt.main([]) == 0
+    out = capsys.readouterr().out
+    summary = out.split("=== summary ===", 1)[1]
+    assert "studio-e2e" in summary and "SKIP" in summary

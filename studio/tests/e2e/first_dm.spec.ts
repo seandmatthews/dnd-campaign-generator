@@ -78,6 +78,7 @@ test('first-DM front half: create -> design -> world -> simulation', async ({ pa
   // no places AND no world yet: refused, naming the missing grounding —
   // a synchronous 422, the cheap refusals never cost a queue slot
   await designBtn.click();
+  await confirmModal(page, 'This costs real credits');
   await expect(designBlock.locator('.design-error'))
     .toContainText('world/geography.yaml');
 
@@ -90,6 +91,7 @@ test('first-DM front half: create -> design -> world -> simulation', async ({ pa
   const designPosts = await countPostsDuring(page, '/simulation/design',
     async () => {
       await designBtn.click();
+      await confirmModal(page, 'This costs real credits');
       // the queue strip names the pass while it runs (ticket 42)
       await expect(page.locator('.queue-strip'))
         .toContainText('sim-design', { timeout: 15_000 });
@@ -103,6 +105,7 @@ test('first-DM front half: create -> design -> world -> simulation', async ({ pa
         .fill('The toll bridge burned; wardens and ferrymen blame each other.');
       await designBlock.locator('.design-places').fill('Harnost');
       await designBtn.click();
+      await confirmModal(page, 'This costs real credits');
       const banner = page.locator('.design-block .queue-banner');
       await expect(banner).toContainText('Queued:', { timeout: 15_000 });
       await banner.locator('.queue-cancel').click();

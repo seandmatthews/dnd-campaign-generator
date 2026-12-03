@@ -836,7 +836,7 @@ def main(argv=None):
             unreadable.add(f)
             continue
         findings.extend(structural_findings(f, text))
-    vale, ran = vale_findings(files)
+    vale, _ran = vale_findings(files)
     findings.extend(vale)
 
     if args.llm:

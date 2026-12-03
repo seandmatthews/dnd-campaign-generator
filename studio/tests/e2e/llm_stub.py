@@ -239,8 +239,9 @@ def _reply_for(prompt: str) -> str:
         return "[]"
     if "chronicler of" in prompt and 'TITLE:' in prompt:
         return CHRONICLE_PROSE
-    if "Reply with the YAML block ONLY" in prompt or (
-            "proposal" in prompt and "action:" not in prompt):
+    if ("Reply with YAML only:" in prompt
+            or "reply with the yaml block only" in prompt.lower()
+            or ("proposal" in prompt and "action:" not in prompt)):
         return _proposal_yaml(prompt)
     if "session notes" in prompt and "suggestions:" in prompt:
         return "```yaml\n" + _extraction_yaml(prompt) + "```"
