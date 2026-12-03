@@ -72,8 +72,9 @@ import views
 import consistency
 import resolve
 from store import (DATA_ROOT, RESOURCE_LEVELS, STATE_FILE, HomeLockBusy,
-                   load_state, read_shape_errors, save_state,
-                   standalone_home_lock, validate_state, places_of)
+                   configure_stdio, load_state, places_of, read_shape_errors,
+                   save_state, standalone_home_lock, validate_state,
+                   write_text_atomic)
 from why import why_cli
 from views import faction_view
 
@@ -94,17 +95,34 @@ class WeekAborted(RuntimeError):
 
 def step_resource(resources, committed, direction):
     """Shift the strongest resource the proposal COMMITTED one grade;
-    direction is +1 / -1. Commit nothing, nothing steps."""
-    staked = [
+    direction is +1 / -1. Commit nothing, nothing steps. Ties break
+    alphabetically by resource key so dict insertion order never biases."""
+    staked = sorted(
         k for k, v in (committed or {}).items()
         if k in resources and v in RESOURCE_LEVELS and v != "none"
-    ]
+    )
     if not staked:
         return
     strongest = max(staked, key=lambda k: RESOURCE_LEVELS.index(committed[k]))
     i = RESOURCE_LEVELS.index(resources[strongest])
     resources[strongest] = RESOURCE_LEVELS[
         max(0, min(len(RESOURCE_LEVELS) - 1, i + direction))]
+
+
+def _next_event_id(state, week, faction_id):
+    """Monotonic event_id for (week, faction_id) so hand-deleting an earlier
+    event never collides with an existing event_id."""
+    prefix = f"ev-{week:04d}-{faction_id}-"
+    existing = {
+        str(ev.get("event_id") or "")
+        for ev in state.get("events", []) if isinstance(ev, dict)
+    }
+    n = sum(1 for ev in state.get("events", [])
+            if isinstance(ev, dict)
+            and ev.get("week") == week and ev.get("actor") == faction_id) + 1
+    while f"{prefix}{n}" in existing:
+        n += 1
+    return f"{prefix}{n}"
 
 
 def event_record(state, faction_id, outcome):
@@ -121,10 +139,8 @@ def event_record(state, faction_id, outcome):
             + (f" (contested vs {vs})" if outcome.get("contested") else "")
             + f", margin {outcome['margin']:+d}")
     week = state["meta"]["clock"]["week"]
-    n = sum(1 for ev in state.get("events", [])
-            if ev.get("week") == week and ev.get("actor") == faction_id)
     ev = {
-        "event_id": f"ev-{week:04d}-{faction_id}-{n + 1}",
+        "event_id": _next_event_id(state, week, faction_id),
         "week": week,
         "actor": faction_id,
         "text": text,
@@ -189,7 +205,7 @@ def apply_outcomes(state, outcomes, proposals):
         apply_mechanical(state, actor, o)
 
 
-def run_live(state):
+def run_live(state, state_path=None):
     # a hand-edited or partial state used to crash AFTER the faction calls'
     # spend; validate_state names the missing piece before anything expensive
     try:
@@ -203,48 +219,55 @@ def run_live(state):
             print(f"error: {issue}")
         print("error: fix state.yaml's projects before running a week")
         sys.exit(2)
-    act = scheduler.activation(state)          # "last week" = the clock as-is
-    held = scheduler.holds(state, act)
+    # Work on a deep copy so WeekAborted leaves the caller's state untouched.
+    working = copy.deepcopy(state)
+    act = scheduler.activation(working)          # "last week" = the clock as-is
+    held = scheduler.holds(working, act)
     # the just-completed week, for consistency's "last week" contract — the
     # bump below makes clock.week the week being simulated, not the past one
-    prev_week = state["meta"]["clock"]["week"]
+    prev_week = working["meta"]["clock"]["week"]
     week = prev_week + 1
-    state["meta"]["clock"]["week"] = week
+    working["meta"]["clock"]["week"] = week
     template = TEMPLATE_FILE.read_text(encoding="utf-8")
 
     # replay identity: the state the week was built on, hashed before any
     # mutation (clock bump, rumor spread, resolution)
-    base_state_sha = hashlib.sha256(
-        pathlib.Path(STATE_FILE).read_bytes()).hexdigest()
+    src_path = pathlib.Path(state_path or STATE_FILE)
+    try:
+        raw_state_bytes = src_path.read_bytes()
+    except OSError:
+        raw_state_bytes = yaml.safe_dump(
+            state, sort_keys=False, allow_unicode=True).encode("utf-8")
+    base_state_sha = hashlib.sha256(raw_state_bytes).hexdigest()
 
     seed = random.SystemRandom().getrandbits(31)
     resolve.set_rng(seed)
-    state.setdefault("meta", {}).setdefault("rng_seeds", {})[str(week)] = seed
+    working.setdefault("meta", {}).setdefault("rng_seeds", {})[str(week)] = seed
     # Per-run ceiling: LLM_MAX_CALLS, else a roster-scaled default (~2
     # calls/faction + narration; every metered POST spends it, retries
     # included, leaving one spare attempt-set per faction). The old flat 24
     # exhausted itself mid-week on a large roster.
     llm.begin_run(limit=llm.env_limit()
-                  or max(24, 3 * len(state["factions"]) + 6))
+                  or max(24, 3 * len(working["factions"]) + 6))
 
-    rumors.spread(state, state.get("rumors", []))   # rumors move before actions do
+    rumors.spread(working, working.get("rumors", []))   # rumors move before actions do
 
     proposals, failed = [], []
     print(f"proposals for week {week}:")
-    for faction in state["factions"]:
+    for faction in working["factions"]:
         if faction["id"] in held:
             reasons = "; ".join(act[faction["id"]]["reasons"])
             print(f"  {faction['id']:<14} HOLDS ({reasons})")
             continue
-        view = faction_view(state, faction["id"])
+        view = faction_view(working, faction["id"])
         try:
             p = llm.propose(view, template, faction["id"])
         except llm.BudgetExceeded:
             # Swallowing budget exhaustion would save an all-holds week as
             # canon (exit 0, clock advanced — indistinguishable from a quiet
-            # week). Abort instead: nothing is written yet (clock bump and
-            # rumor spread are memory-only), and the non-zero exit keeps the
-            # studio from staging the half-run week.
+            # week). Abort instead: nothing is written yet (working copy is
+            # discarded, caller's state stays untouched), and the non-zero exit
+            # keeps the studio from staging the half-run week.
             usage = llm.run_usage()
             raise WeekAborted(
                 f"per-run LLM ceiling reached ({usage['calls']} calls, "
@@ -263,11 +286,11 @@ def run_live(state):
             print(f"  {faction['id']:<14} HOLDS (proposal failed: {e})")
             failed.append(faction["id"])
             continue
-        for w in consistency.check(p, state, faction["id"], last_week=prev_week):
+        for w in consistency.check(p, working, faction["id"], last_week=prev_week):
             print(f"  [consistency] {faction['id']}: {w['kind']} — {w['detail']}")
         # State-truth backstop (projects.py's contract): an invalid project
         # action is refused — the faction holds, never resolved as ordinary.
-        updates, pfindings = projects.validate_action(p, state, faction["id"])
+        updates, pfindings = projects.validate_action(p, working, faction["id"])
         if pfindings:
             print(f"  {faction['id']:<14} HOLDS (project action refused: "
                   f"{pfindings[0]})")
@@ -278,7 +301,7 @@ def run_live(state):
         # line and the rumor mill quotes THAT (events.claim_text)
         if p.get("intent") in ("work_project", "sabotage_project") \
                 and not p.get("public_action"):
-            proj = projects.find_project(state, p.get("project_id"))
+            proj = projects.find_project(working, p.get("project_id"))
             if proj is not None and proj.get("visibility") != "public":
                 p["public_action"] = (
                     f"{faction['id']} was seen moving against "
@@ -293,8 +316,7 @@ def run_live(state):
     if not proposals and failed:
         # a week where every acting faction's proposal FAILED is not a
         # quiet week — written canon would be indistinguishable from one
-        # (same rule as budget exhaustion; the memory-only clock bump and
-        # rumor spread above are discarded with this exception)
+        # (working copy is discarded; caller's state stays untouched)
         raise WeekAborted(
             f"every acting faction's proposal failed ({', '.join(failed)}) "
             "— the week was NOT written: no state, no chronicle, no "
@@ -308,28 +330,30 @@ def run_live(state):
     # Freeze the resolver's exact input before mutation so the week can be
     # re-resolved after the state has moved on (the old hash-only scheme
     # failed verification immediately post-week).
-    replay_input = copy.deepcopy(state)
-    outcomes = resolve.resolve_tick(proposals, state)
+    replay_input = copy.deepcopy(working)
+    outcomes = resolve.resolve_tick(proposals, working)
     for o in outcomes:
         kind = "defensive" if o.get("defensive") else \
                "CONTESTED WIN" if o["contested"] and o["success"] else \
                "CONTESTED LOSS" if o["contested"] else \
                "success" if o["success"] else "fail"
         print(f"  {o['actor']:<14} {kind:<14} margin {o['margin']:+d}")
-    apply_outcomes(state, outcomes, proposals)
-    project_report = projects.apply_week(state, proposals, outcomes)
+    apply_outcomes(working, outcomes, proposals)
+    project_report = projects.apply_week(working, proposals, outcomes)
     for line in projects.report_lines(project_report):
         print(f"  [projects] {line}")
 
-    state["rumors"] = state.get("rumors", []) + rumors.spawn_from_events(state)
+    working["rumors"] = working.get("rumors", []) + rumors.spawn_from_events(working)
 
-    # State is the canon commit point: save it first, then replay trail,
-    # then chronicle — a crash after loses only derived artifacts. The old
-    # order could leave a chronicle for a week the state never recorded.
-    save_state(state)
+    # State is the canon commit point: save it first, then commit back into
+    # caller's state dict, then replay trail, then chronicle — a crash after
+    # loses only derived artifacts.
+    save_state(working, state_path)
+    state.clear()
+    state.update(working)
     save_replay(week, seed, proposals, outcomes, base_state_sha, replay_input,
                 projects_report=project_report)
-    chronicle = write_chronicle(state, week, outcomes, held,
+    chronicle = write_chronicle(working, week, outcomes, held,
                                 projects_report=project_report,
                                 proposals=proposals)
     print(f"week {week} written (rng seed {seed}); chronicle: {chronicle.name}")
@@ -375,8 +399,10 @@ def save_replay(week, seed, proposals, outcomes, base_state_sha,
     while path.exists():
         path = replay_dir / f"week-{week}-{n}.yaml"
         n += 1
-    with open(path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(doc, f, sort_keys=False, allow_unicode=True, width=100)
+    write_text_atomic(
+        path,
+        yaml.safe_dump(doc, sort_keys=False, allow_unicode=True, width=100),
+    )
     return path
 
 
@@ -402,86 +428,89 @@ def replay_verify(path):
     rule_version mismatch refuses the dice: the rules changed, so sameness
     would be meaningless. An old replay without the section still verifies
     its dice — and says so, never claiming mechanics it never stored."""
+    saved_rng = resolve._rng
     try:
-        with open(path, encoding="utf-8") as f:
-            doc = yaml.safe_load(f)
-        if not isinstance(doc, dict):
-            raise ValueError("not a mapping")
-        missing = [k for k in ("seed", "proposals", "outcomes")
-                   if k not in doc]
-        if missing:
-            raise ValueError(f"missing {', '.join(missing)}")
-        # catch by contract, not by exception list: the comparison loop and
-        # the project recompute index into these lists, so anything that is
-        # not a list of mappings is a malformed file refused HERE (a
-        # non-dict outcome entry used to escape as an AttributeError from
-        # _divergence_message, outside every guard)
-        for key in ("proposals", "outcomes"):
-            if not isinstance(doc[key], list):
-                raise ValueError(f"{key} is not a list")
-            bad = [str(i + 1) for i, e in enumerate(doc[key])
-                   if not isinstance(e, dict)]
-            if bad:
-                raise ValueError(
-                    f"{key} entries {', '.join(bad)} are not mappings")
-        if doc.get("rule_version") != resolve.RULE_VERSION:
+        try:
+            with open(path, encoding="utf-8") as f:
+                doc = yaml.safe_load(f)
+            if not isinstance(doc, dict):
+                raise ValueError("not a mapping")
+            missing = [k for k in ("seed", "proposals", "outcomes")
+                       if k not in doc]
+            if missing:
+                raise ValueError(f"missing {', '.join(missing)}")
+            seed = doc["seed"]
+            if not isinstance(seed, int) or isinstance(seed, bool):
+                raise ValueError(f"seed must be an integer, not {seed!r}")
+            for key in ("proposals", "outcomes"):
+                if not isinstance(doc[key], list):
+                    raise ValueError(f"{key} is not a list")
+                bad = [str(i + 1) for i, e in enumerate(doc[key])
+                       if not isinstance(e, dict)]
+                if bad:
+                    raise ValueError(
+                        f"{key} entries {', '.join(bad)} are not mappings")
+            if doc.get("rule_version") != resolve.RULE_VERSION:
+                return False, (
+                    f"replay file is rule version {doc.get('rule_version')}, "
+                    f"resolver is {resolve.RULE_VERSION} — not comparable")
+            base_state = doc.get("base_state")
+            if isinstance(base_state, dict):
+                state = copy.deepcopy(base_state)
+            else:
+                base_sha = doc.get("base_state_sha256")
+                if base_sha:
+                    current_sha = hashlib.sha256(
+                        pathlib.Path(STATE_FILE).read_bytes()).hexdigest()
+                    if current_sha != base_sha:
+                        return False, (
+                            f"week {doc.get('week')} cannot be verified: "
+                            "the engine home's state.yaml has changed since the week ran "
+                            "(base-state hash mismatch) — the outcomes were "
+                            "resolved against a state that no longer exists")
+                state = load_state(STATE_FILE)
+            resolve.set_rng(seed)
+            recomputed = resolve.resolve_tick(doc["proposals"], state)
+        except (OSError, yaml.YAMLError, KeyError, ValueError, TypeError) as e:
+            return False, f"replay file is unreadable or malformed: {e}"
+        if recomputed != doc["outcomes"]:
+            return _divergence_message(doc, recomputed)
+        project_doc = doc.get("projects")
+        if not isinstance(project_doc, dict):
+            return True, (f"week {doc.get('week')} replays identically (dice; "
+                          "recorded before project mechanics)")
+        if doc.get("project_rule_version") != projects.RULE_VERSION:
             return False, (
-                f"replay file is rule version {doc.get('rule_version')}, "
-                f"resolver is {resolve.RULE_VERSION} — not comparable")
-        base_state = doc.get("base_state")
-        if isinstance(base_state, dict):
-            state = copy.deepcopy(base_state)
-        else:
-            base_sha = doc.get("base_state_sha256")
-            if base_sha:
-                current_sha = hashlib.sha256(
-                    pathlib.Path(STATE_FILE).read_bytes()).hexdigest()
-                if current_sha != base_sha:
-                    return False, (
-                        f"week {doc.get('week')} cannot be verified: "
-                        "the engine home's state.yaml has changed since the week ran "
-                        "(base-state hash mismatch) — the outcomes were "
-                        "resolved against a state that no longer exists")
-            state = load_state(STATE_FILE)
-        resolve.set_rng(doc["seed"])
-        recomputed = resolve.resolve_tick(doc["proposals"], state)
-    except (OSError, yaml.YAMLError, KeyError, ValueError, TypeError) as e:
-        return False, f"replay file is unreadable or malformed: {e}"
-    if recomputed != doc["outcomes"]:
-        return _divergence_message(doc, recomputed)
-    project_doc = doc.get("projects")
-    if not isinstance(project_doc, dict):
-        return True, (f"week {doc.get('week')} replays identically (dice; "
-                      "recorded before project mechanics)")
-    if doc.get("project_rule_version") != projects.RULE_VERSION:
-        # exactly the dice path's rule_version gate: after a project
-        # mechanics bump, an old replay must report the rules changed, not
-        # "diverged" — which would imply corruption
-        return False, (
-            f"week {doc.get('week')} dice verified, but the replay file is "
-            f"project rule version {doc.get('project_rule_version')}, "
-            f"engine is {projects.RULE_VERSION} — project mechanics are "
-            "not comparable")
-    if not isinstance(doc.get("base_state"), dict):
-        return False, ("week "
-                       f"{doc.get('week')} carries a project report but no "
-                       "embedded base state — project mechanics cannot be "
-                       "recomputed")
-    try:
-        pstate = copy.deepcopy(state)
-        resolve.set_rng(doc["seed"])
-        poutcomes = resolve.resolve_tick(doc["proposals"], pstate)
-        apply_outcomes(pstate, poutcomes, doc["proposals"])
-        reproject = projects.apply_week(pstate, doc["proposals"], poutcomes)
-    except (KeyError, ValueError, TypeError, StopIteration) as e:
-        return False, (f"week {doc.get('week')} project mechanics could not "
-                       f"be recomputed: {e}")
-    if reproject == project_doc:
-        return True, f"week {doc.get('week')} replays identically (dice and projects)"
-    return False, (f"week {doc.get('week')} diverged in project mechanics: "
-                   f"recorded {project_doc.get('deltas')}/"
-                   f"{project_doc.get('completions')} vs recomputed "
-                   f"{reproject.get('deltas')}/{reproject.get('completions')}")
+                f"week {doc.get('week')} dice verified, but the replay file is "
+                f"project rule version {doc.get('project_rule_version')}, "
+                f"engine is {projects.RULE_VERSION} — project mechanics are "
+                "not comparable")
+        if not isinstance(doc.get("base_state"), dict):
+            return False, ("week "
+                           f"{doc.get('week')} carries a project report but no "
+                           "embedded base state — project mechanics cannot be "
+                           "recomputed")
+        try:
+            pstate = copy.deepcopy(state)
+            resolve.set_rng(seed)
+            poutcomes = resolve.resolve_tick(doc["proposals"], pstate)
+            apply_outcomes(pstate, poutcomes, doc["proposals"])
+            reproject = projects.apply_week(pstate, doc["proposals"], poutcomes)
+        except (KeyError, ValueError, TypeError, StopIteration) as e:
+            return False, (f"week {doc.get('week')} project mechanics could not "
+                           f"be recomputed: {e}")
+        if reproject == project_doc:
+            return True, f"week {doc.get('week')} replays identically (dice and projects)"
+        return False, (f"week {doc.get('week')} diverged in project mechanics: "
+                       f"recorded {project_doc.get('deltas')}/"
+                       f"{project_doc.get('completions')} vs recomputed "
+                       f"{reproject.get('deltas')}/{reproject.get('completions')}")
+    finally:
+        resolve._rng = saved_rng
+
+
+def _fmt_margin(val):
+    return f"{val:+d}" if isinstance(val, int) and not isinstance(val, bool) else repr(val)
 
 
 def _divergence_message(doc, recomputed):
@@ -491,8 +520,8 @@ def _divergence_message(doc, recomputed):
         return False, (f"week {doc.get('week')} diverged: "
                        f"{len(doc['outcomes'])} recorded outcomes vs "
                        f"{len(recomputed)} recomputed")
-    diffs = [f"{r.get('actor', '?')}:{r.get('margin', 0):+d}"
-             f"!={s.get('margin', 0):+d}"
+    diffs = [f"{r.get('actor', '?')}:{_fmt_margin(r.get('margin', 0))}"
+             f"!={_fmt_margin(s.get('margin', 0))}"
              for r, s in zip(doc["outcomes"], recomputed) if r != s][:5]
     return False, f"week {doc.get('week')} diverged ({diffs})"
 
@@ -569,23 +598,48 @@ def write_chronicle(state, week, outcomes, held=(), projects_report=None,
               file=sys.stderr)
         prose = ""
     title = None
-    match = re.search(r"^TITLE:\s*(.+)$", prose, re.MULTILINE)
-    if match:
-        title = match.group(1).strip()
-        prose = prose[:match.start()].rstrip()
+    # Parse TITLE: only from the trailing line (or right before a trailing
+    # [truncated] marker, preserving [truncated]), so an early TITLE: line
+    # never wipes out the rest of the chronicle prose.
+    truncated = False
+    stripped = prose.rstrip()
+    if stripped.endswith("[truncated]"):
+        truncated = True
+        stripped = stripped[:-len("[truncated]")].rstrip()
+    lines_prose = stripped.splitlines()
+    if lines_prose:
+        last_m = re.match(r"^TITLE:\s*(.+)$", lines_prose[-1].strip())
+        if last_m:
+            title = last_m.group(1).strip()
+            lines_prose.pop()
+            prose = "\n".join(lines_prose).rstrip()
+            if truncated:
+                prose = (prose + "\n\n[truncated]") if prose else "[truncated]"
+        elif len(lines_prose) >= 1:
+            # Handle a single-line TITLE-only narrator output or leading TITLE
+            # ONLY by removing just that line while keeping all other prose.
+            first_m = re.match(r"^TITLE:\s*(.+)$", lines_prose[0].strip())
+            if first_m:
+                title = first_m.group(1).strip()
+                prose = "\n".join(lines_prose[1:]).strip()
+                if truncated:
+                    prose = (prose + "\n\n[truncated]") if prose else "[truncated]"
     # a disobedient 150-char title must not push the filename past Windows
     # MAX_PATH after the spend (the spine caps entity stems at 80 too)
     slug = re.sub(r"[^a-z0-9]+", "-", (title or "the week").lower()) \
         .strip("-")[:80].rstrip("-")
     out = _free_chronicle_path(week, slug or "untitled")
 
+    def _cell(val):
+        return " ".join(str(val).splitlines()).replace("|", "\\|")
+
     table = ["", "---", "", "## Behind the screen", "",
              "| faction | action | roll+bonus | contested | margin | outcome |",
              "|---|---|---|---|---|---|"]
     for o in outcomes:
         table.append(
-            f"| {o['actor']} | {o['action']} | {o['roll']}+{o['bonus']}"
-            f"{' vs ' + o['vs'] if o.get('contested') else ' vs DC ' + str(o['dc'])} "
+            f"| {_cell(o['actor'])} | {_cell(o['action'])} | {o['roll']}+{o['bonus']}"
+            f"{' vs ' + _cell(o['vs']) if o.get('contested') else ' vs DC ' + str(o['dc'])} "
             f"| {'yes' if o.get('contested') else 'no'} | {o['margin']:+d} "
             f"| {'success' if o['success'] else 'fail'} |"
         )
@@ -597,9 +651,9 @@ def write_chronicle(state, week, outcomes, held=(), projects_report=None,
     if project_lines:
         table += ["", "## Projects", ""]
         table += [f"- {ln}" for ln in project_lines]
-    out.write_text(
+    write_text_atomic(
+        out,
         f"# Week {week} — {title or place_label}\n\n{prose}\n{chr(10).join(table)}\n",
-        encoding="utf-8",
     )
     return out
 
@@ -614,6 +668,7 @@ def place_label_of(state):
 
 
 def main(argv=None):
+    configure_stdio()
     argv = sys.argv[1:] if argv is None else argv
     if "--replay" in argv:
         i = argv.index("--replay")
@@ -635,18 +690,15 @@ def main(argv=None):
                 try:
                     state = load_state()
                 except OSError as e:
-                    print(f"error: world/state.yaml cannot be read: {e}",
+                    print(f"error: engine-home/state.yaml cannot be read: {e}",
                           file=sys.stderr)
                     return 2
                 except yaml.YAMLError as e:
-                    # a corrupt state file (a hand edit, a bad merge) must
-                    # not surface as a raw traceback — and certainly not
-                    # after a spend
-                    print(f"error: world/state.yaml does not parse as "
+                    print(f"error: engine-home/state.yaml does not parse as "
                           f"YAML: {e}", file=sys.stderr)
                     return 2
                 if not isinstance(state, dict):
-                    print("error: world/state.yaml is empty or not a mapping",
+                    print("error: engine-home/state.yaml is empty or not a mapping",
                           file=sys.stderr)
                     return 2
                 try:
@@ -661,16 +713,14 @@ def main(argv=None):
     try:
         state = load_state()
     except OSError as e:
-        print(f"error: world/state.yaml cannot be read: {e}", file=sys.stderr)
+        print(f"error: engine-home/state.yaml cannot be read: {e}", file=sys.stderr)
         return 2
     except yaml.YAMLError as e:
-        # a corrupt state file (a hand edit, a bad merge) must not surface
-        # as a raw traceback — and certainly not after a spend
-        print(f"error: world/state.yaml does not parse as YAML: {e}",
+        print(f"error: engine-home/state.yaml does not parse as YAML: {e}",
               file=sys.stderr)
         return 2
     if not isinstance(state, dict):
-        print("error: world/state.yaml is empty or not a mapping",
+        print("error: engine-home/state.yaml is empty or not a mapping",
               file=sys.stderr)
         return 2
     if "--why" in argv:

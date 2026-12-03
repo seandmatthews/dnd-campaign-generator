@@ -264,6 +264,33 @@ def test_structured_events_spawn_clean_claims_and_quiet_failures():
     print("  structured: clean claims, quiet failures, rival hears  OK")
 
 
+def test_spread_no_starvation_and_monotonic_ids():
+    """Ticket 84:
+    1. Spreading multiple rumors across 5 factions reaches 4th/5th factions
+       instead of permanently starving them behind alphabetical candidates[0].
+    2. Hand-deleting an earlier rumor never causes spawn_from_events() to
+       collide with an existing rumor ID.
+    """
+    st = small_state(faction_ids=("a", "b", "c", "d", "e"), week=5)
+    st["rumors"] = [
+        {"id": f"rumor_{i:04d}", "born_week": 4, "origin": "a",
+         "claim": f"claim {i}", "truth": True, "fidelity": "eyewitness",
+         "transmissions": [], "heard_by": ["a"]}
+        for i in range(1, 6)
+    ]
+    spread(st, st["rumors"])
+    recipients = {r["transmissions"][-1]["to"] for r in st["rumors"]}
+    assert {"b", "c", "d", "e"} <= recipients, recipients
+
+    # Delete rumor_0001..0003 leaving rumor_0005 -> next spawned must be rumor_0006
+    st["rumors"] = [st["rumors"][-1]]
+    st["events"] = [{"week": 5, "actor": "b", "text": "B acts", "outcome": "succeeded",
+                     "contested": True, "vs": "e", "margin": 2}]
+    spawned = spawn_from_events(st)
+    assert spawned[0]["id"] == "rumor_0006", spawned
+    assert "e" in spawned[0]["heard_by"], "contested winner's rival also witnessed it"
+
+
 if __name__ == "__main__":
     tests = [
         test_spawn_one_rumor_per_faction_event,

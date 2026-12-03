@@ -653,13 +653,19 @@ def test_resume_at_target_completes():
 
 def test_operations_create_pause_resume_abandon_edit():
     s = state()
-    ops = [{"id": "op-1", "op": "create", "reason": "setup",
-            "project": ferry()},
-           {"id": "op-2", "op": "create", "reason": "second active",
-            "project": dict(ferry(title="Another"))}]
-    norm, findings = apply_operations(s, ops, id_factory=lambda: "0001")
+    # Atomic batch: a second active project fails the whole batch cleanly
+    bad_ops = [{"id": "op-1", "op": "create", "reason": "setup",
+                "project": ferry()},
+               {"id": "op-2", "op": "create", "reason": "second active",
+                "project": dict(ferry(title="Another"))}]
+    _norm_bad, findings = apply_operations(s, bad_ops, id_factory=lambda: "0001")
     assert findings and "one active project" in findings[0], \
         "a second active project for one owner is refused"
+    assert not projects_of(s), "failed batch leaves state untouched"
+    # Valid single create lands cleanly
+    norm, findings_ok = apply_operations(
+        s, [bad_ops[0]], id_factory=lambda: "0001")
+    assert not findings_ok, findings_ok
     assert len(norm) == 1 and projects_of(s)[0]["id"] == \
         "project-buy-the-ferry-co-0001"
     proj = projects_of(s)[0]
@@ -672,6 +678,7 @@ def test_operations_create_pause_resume_abandon_edit():
          "reason": "the auctions moved", "set": {"target": 5}},
     ])
     assert not findings2, findings2
+    proj = projects_of(s)[0]
     assert proj["status"] == "active" and proj["target"] == 5
     _, findings6 = apply_operations(s, [
         {"id": "op-6", "op": "edit", "project_id": proj["id"],
@@ -682,6 +689,7 @@ def test_operations_create_pause_resume_abandon_edit():
     proj["progress"] = 2
     apply_operations(s, [{"id": "op-7", "op": "pause",
                           "project_id": proj["id"], "reason": "hold"}])
+    proj = projects_of(s)[0]
     assert proj["progress"] == 2 and proj["status"] == "paused"
     apply_operations(s, [{"id": "op-8", "op": "abandon",
                           "project_id": proj["id"], "reason": "done"}])
@@ -972,11 +980,19 @@ def test_ferry_scenario_four_weeks_through_run_live():
     tick.llm.narrate_week = lambda *a, **k: "TITLE: The Ferry\nprose."
     try:
         s = state(week=8)
+        # mint stays engaged via hostility + pressure so it acts in week 11
+        # without relying on self-mention in its own event text
+        mint_f = next(f for f in s["factions"] if f["id"] == "mint")
+        mint_f["disposition"] = {"wardens": "hostile"}
+        mint_f["resources"]["legitimacy"] = "none"
         proj = mk(s, dict(ferry(visibility="public")))  # mint may sabotage
         # week 8 history touches both factions so neither holds
-        s["events"] = [{"week": 8, "actor": "wardens",
-                        "text": "wardens moved on mint", "contested": True,
-                        "vs": "mint", "outcome": "succeeded", "margin": 1}]
+        s["events"] = [
+            {"week": 8, "actor": "wardens", "text": "wardens moved on mint",
+             "contested": True, "vs": "mint", "outcome": "succeeded", "margin": 1},
+            {"week": 8, "actor": "mint", "text": "mint contested wardens",
+             "contested": True, "vs": "wardens", "outcome": "failed", "margin": -1},
+        ]
         tick.STATE_FILE.write_text(yaml.safe_dump(s), encoding="utf-8")
         tick.llm.propose = lambda view, template, actor: next(
             p for p in proposals_for(view["week"], proj["id"])
@@ -1134,6 +1150,63 @@ def test_restricted_project_never_leaks_to_rumors_or_narrator(tmp_path):
         captured_outcomes
     assert any("Wardens reinforced their cellar stonework" in o["action"]
                for o in captured_outcomes), captured_outcomes
+
+
+def test_projects_atomic_ops_create_guards_and_slot_uniqueness():
+    """Ticket 84:
+    1. apply_operations() is atomic on partial failure and handles non-dict ops.
+    2. _op_create rejects duplicate IDs and direct status='completed', while
+       allowing paused creates alongside an existing active project.
+    3. completion_pass completes multi-effect projects whose effects omit slot.
+    """
+    s = state(week=5)
+    # 1. Partial failure (good op followed by bad non-dict op) leaves state untouched
+    _norm, findings = apply_operations(s, [
+        {"id": "op-1", "op": "create", "reason": "valid",
+         "project": dict(ferry(), id="proj-a")},
+        "not-a-dict",
+    ])
+    assert findings, "expected finding for non-dict op"
+    assert not projects_of(s), "failed batch must leave state completely untouched"
+
+    # 2. Create proj-a active; reject duplicate id and direct completed; allow paused
+    _n, f_ok = apply_operations(s, [
+        {"id": "op-1", "op": "create", "reason": "start",
+         "project": dict(ferry(), id="proj-a")},
+    ])
+    assert not f_ok, f_ok
+    _, f_dup = apply_operations(s, [
+        {"id": "op-dup", "op": "create", "reason": "dup",
+         "project": dict(ferry(), id="proj-a", status="paused")},
+    ])
+    assert any("already exists" in f for f in f_dup), f_dup
+    _, f_comp = apply_operations(s, [
+        {"id": "op-comp", "op": "create", "reason": "cheat",
+         "project": dict(ferry(), id="proj-c", status="completed")},
+    ])
+    assert any("completed" in f for f in f_comp), f_comp
+    _, f_paused = apply_operations(s, [
+        {"id": "op-p", "op": "create", "reason": "backlog",
+         "project": dict(ferry(title="Backlog"), id="proj-b", status="paused")},
+    ])
+    assert not f_paused, f_paused
+
+    # 3. Multi-effect project omitting 'slot' completes cleanly without colliding on ':x'
+    p = projects.find_project(s, "proj-a")
+    p["progress"] = p["target"]
+    p["completion"] = {
+        "text": "Dual reward",
+        "effects": [
+            {"type": "set_resource", "faction_id": "wardens",
+             "resource": "coin", "after": "high", "reason": "Coin windfall"},
+            {"type": "set_resource", "faction_id": "wardens",
+             "resource": "legitimacy", "after": "high", "reason": "Prestige gain"},
+        ],
+    }
+    completions, blocked, errs = completion_pass(s, week=5)
+    assert completions == ["proj-a"] and not blocked and not errs, \
+        (completions, blocked, errs)
+    assert p["status"] == "completed"
 
 
 if __name__ == "__main__":

@@ -8,15 +8,29 @@ means the events logged at state["meta"]["clock"]["week"] — the most recent
 resolved week. Call activation(state) before advancing the clock.
 """
 
+import pathlib
 import re
+import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import events
 import projects
 from store import place_words
 
-_WORD_RE = re.compile(r"[a-z0-9_]+")
+_WORD_RE = re.compile(r"[^\W]+(?:-[^\W]+)*", re.UNICODE)
 _ARTICLES = {"the", "of", "a", "an"}
 _IDLE_CAP = 3
+
+
+def _tokenize(text):
+    out = set()
+    for tok in _WORD_RE.findall(str(text or "").lower()):
+        out.add(tok)
+        if "-" in tok:
+            for part in tok.split("-"):
+                if part:
+                    out.add(part)
+    return out
 
 
 def _name_tokens(faction, place_words_set=frozenset()):
@@ -25,11 +39,10 @@ def _name_tokens(faction, place_words_set=frozenset()):
     of its districts — a word that names both a place and a faction (the
     Reliquary quarter vs the Reliquary) must not activate the faction on a
     mere mention of the place."""
-    words = set(_WORD_RE.findall(faction["name"].lower()))
-    # ids are text (validate_state enforces it for --live); str() keeps an
-    # id YAML parsed as a number from dying on len() below when a state
-    # reaches here without the gate (hand-built, replay-side)
-    words.add(str(faction["id"]))
+    words = _tokenize(faction.get("name", ""))
+    # ids are text (validate_state enforces it for --live); str().lower()
+    # keeps case-mixed or numeric ids matching consistently.
+    words.add(str(faction["id"]).lower())
     return {w for w in words if len(w) > 1 and w not in _ARTICLES} - place_words_set
 
 
@@ -40,20 +53,21 @@ def _city_words(state):
 
 
 def _words(text):
-    return set(_WORD_RE.findall(text.lower()))
+    return _tokenize(text)
 
 
 def _in_week(evs, fid, tokens, include_actor):
     """The shared walk: vs target (of another faction's event unless
-    include_actor), text-mention, and — when include_actor — being the
-    actor. _touched and _present are this predicate with the actor term
-    on/off."""
+    include_actor), text-mention (of another faction's event unless
+    include_actor — self-mentions in your own event never count as being
+    'targeted last week'), and — when include_actor — being the actor."""
     for ev in evs:
         if events.vs_of(ev) == fid and (include_actor or ev.get("actor") != fid):
             return True
         if include_actor and ev.get("actor") == fid:
             return True
-        if _words(ev.get("text", "")) & tokens:
+        if (include_actor or ev.get("actor") != fid) \
+                and (_words(ev.get("text", "")) & tokens):
             return True
     return False
 

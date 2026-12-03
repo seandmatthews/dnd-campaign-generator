@@ -78,7 +78,7 @@ def digest(state):
     events = (state.get("events") or [])[-LEDGER_WINDOW:]
     rumors = [r for r in (state.get("rumors") or [])
               if isinstance(r, dict) and r.get("fidelity") != "dead"
-              ][:RUMOR_WINDOW]
+              ][-RUMOR_WINDOW:]
     return {
         "clock": (state.get("meta") or {}).get("clock"),
         "places": [p.get("name") for p in places_of(state)],
@@ -121,6 +121,9 @@ def propose_updates(state, ask):
         else:
             return [], ["the model's reply had no updates list — treated "
                         "as no proposal"]
+    if not isinstance(items, list):
+        return [], ["the model's updates field was not a list — treated "
+                    "as no proposal"]
     updates, findings, seen = [], [], set()
     for i, item in enumerate(items or []):
         if not isinstance(item, dict):

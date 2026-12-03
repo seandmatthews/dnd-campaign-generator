@@ -538,6 +538,10 @@ def validate_action(proposal, state, actor_id):
         if str(project.get("faction_id")) != str(actor_id):
             return {}, [(f"work targets your own project — {pid!r} belongs "
                          f"to {project.get('faction_id')!r}")]
+        if project.get("progress", 0) >= project.get("target", DEFAULT_TARGET):
+            return {}, [(f"project {pid!r} is already at target "
+                         f"({project.get('progress')}/{project.get('target')}) "
+                         "— work cannot advance it further")]
         faction = next((f for f in state.get("factions", [])
                         if f.get("id") == actor_id), None)
         ok, missing = requirements_state(project, faction or {})
@@ -668,8 +672,9 @@ def completion_pass(state, week):
     for project in candidates:
         pid = str(project.get("id"))
         effects_in = [
-            {"id": f"{pid}:{eff.get('slot') or 'x'}", **eff}
-            for eff in (project.get("completion") or {}).get("effects", [])
+            {"id": f"{pid}:{eff.get('slot') or f'slot-{idx}'}", **eff}
+            for idx, eff in enumerate(
+                (project.get("completion") or {}).get("effects") or [], 1)
             if isinstance(eff, dict)
         ]
         errs = []
@@ -780,17 +785,18 @@ def report_lines(report):
 
 def apply_operations(state, operations, week=None, id_factory=None):
     """Typed DM operations (create/edit/pause/resume/abandon) against an
-    in-memory state, in order. Returns (normalized_operations, findings) —
-    findings non-empty means the batch is REFUSED whole (the caller never
-    persists a partial edit). No LLM anywhere."""
+    in-memory state, in order, ATOMICALLY: everything validates and runs
+    against a deep copy first, and `state` is mutated only when the entire
+    batch has zero findings. Returns (normalized_operations, findings)."""
     week = week if week is not None \
         else (state or {}).get("meta", {}).get("clock", {}).get("week", 0)
+    working = copy.deepcopy(state) if isinstance(state, dict) else {}
     norm_ops, findings = [], []
     for i, op in enumerate(operations or []):
-        oid = str((op or {}).get("id") or f"op-{i + 1}")
         if not isinstance(op, dict):
-            findings.append(f"operation {oid}: not a mapping")
+            findings.append(f"operation op-{i + 1}: not a mapping")
             continue
+        oid = str(op.get("id") or f"op-{i + 1}")
         kind = str(op.get("op") or "").strip()
         reason = _one_line(op.get("reason"), OBJECTIVE_MAX)
         if not reason:
@@ -798,15 +804,18 @@ def apply_operations(state, operations, week=None, id_factory=None):
                             "see what justifies this)")
             continue
         if kind == "create":
-            _op_create(state, op, oid, reason, week, id_factory,
+            _op_create(working, op, oid, reason, week, id_factory,
                        norm_ops, findings)
         elif kind in ("pause", "resume", "abandon"):
-            _op_status(state, op, oid, kind, reason, norm_ops, findings)
+            _op_status(working, op, oid, kind, reason, norm_ops, findings)
         elif kind == "edit":
-            _op_edit(state, op, oid, reason, norm_ops, findings)
+            _op_edit(working, op, oid, reason, norm_ops, findings)
         else:
             findings.append(f"operation {oid}: unknown op {kind!r} (use one "
                             f"of {', '.join(OPERATION_KINDS)})")
+    if not findings and isinstance(state, dict):
+        state.clear()
+        state.update(working)
     return norm_ops, findings
 
 
@@ -826,13 +835,24 @@ def _op_create(state, op, oid, reason, week, id_factory, norm_ops, findings):
     if errs:
         findings.extend(f"operation {oid}: {e}" for e in errs)
         return
-    clash = one_active_clause(state, record["faction_id"])
-    if clash is not None:
+    if record.get("status") == "completed":
         findings.append(
-            f"operation {oid}: {record['faction_id']} already runs the "
-            f"active project {clash.get('id')!r} — one active project per "
-            "faction; pause or abandon it first")
+            f"operation {oid}: cannot create a project with status 'completed' "
+            "directly — create it active and complete it through progress")
         return
+    if find_project(state, record["id"]) is not None:
+        findings.append(
+            f"operation {oid}: project id {record['id']!r} already exists — "
+            "each project needs a unique id")
+        return
+    if record.get("status") == "active":
+        clash = one_active_clause(state, record["faction_id"])
+        if clash is not None:
+            findings.append(
+                f"operation {oid}: {record['faction_id']} already runs the "
+                f"active project {clash.get('id')!r} — one active project per "
+                "faction; pause or abandon it first")
+            return
     state.setdefault("projects", []).append(record)
     norm_ops.append({"id": oid, "op": "create", "reason": reason,
                      "project_id": record["id"], "project": record})
@@ -1038,6 +1058,9 @@ def _cmd_changes_locked(args, mode, changes_path):
     state, err = _load(args.state)
     if err:
         print(f"error: {err}", file=sys.stderr)
+        return 1
+    if not isinstance(state, dict):
+        print("error: state file is empty or not a mapping", file=sys.stderr)
         return 1
     try:
         with open(changes_path, encoding="utf-8") as f:

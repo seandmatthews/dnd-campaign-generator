@@ -431,6 +431,63 @@ def test_cli_quoted_padded_scalars_apply_normalized():
         store.validate_state(after)
 
 
+def test_effects_reason_source_and_post_batch_completion():
+    """Ticket 84:
+    1. Project effects require a non-empty reason.
+    2. Whitespace-padded type (' set_project_progress ') validates and applies.
+    3. apply_session_record forwards top-level source onto effect audit events.
+    4. completion_pass runs ONCE post-batch so simultaneous overlapping
+       completions block together instead of letting the first win by order.
+    """
+    state = fresh_state()
+    state["projects"] = [
+        {
+            "id": "p1", "faction_id": "mint", "title": "P1", "objective": "O1",
+            "status": "active", "progress": 2, "target": 3, "visibility": "public",
+            "completion": {"text": "Done 1", "effects": [
+                {"slot": "s1", "type": "set_resource", "faction_id": "mint",
+                 "resource": "coin", "after": "high", "reason": "P1 payout"}
+            ]},
+        },
+        {
+            "id": "p2", "faction_id": "bastard", "title": "P2", "objective": "O2",
+            "status": "active", "progress": 2, "target": 3, "visibility": "public",
+            "completion": {"text": "Done 2", "effects": [
+                {"slot": "s1", "type": "set_resource", "faction_id": "mint",
+                 "resource": "coin", "after": "none", "reason": "P2 drain"}
+            ]},
+        },
+    ]
+
+    # 1. Missing reason on project effect is refused
+    applied, errs = apply_effects(state, [{
+        "id": "no-reason", "type": "set_project_progress",
+        "project_id": "p1", "after": 3,
+    }], week=5)
+    assert applied == 0 and any("reason" in e for e in errs), errs
+
+    # 2 & 3 & 4. Padded type + top-level source + simultaneous overlap post-batch
+    rec = {
+        "source": "session:s9", "week": 5, "events": [],
+        "effects": [
+            {"id": "prog-1", "type": " set_project_progress ",
+             "project_id": "p1", "after": 3, "reason": "Party aided P1"},
+            {"id": "prog-2", "type": "set_project_progress",
+             "project_id": "p2", "after": 3, "reason": "Party aided P2"},
+        ],
+    }
+    ev_n, eff_n, errs = apply_session_record(rec, state)
+    assert not errs and eff_n == 2, (ev_n, eff_n, errs)
+    audit_evs = [e for e in state["events"] if e.get("effect") in ("prog-1", "prog-2")]
+    assert len(audit_evs) == 2
+    assert all(e.get("source") == "session:s9" for e in audit_evs), audit_evs
+    # Both reached target in the same batch with overlapping mint.coin writes -> BOTH stay active & blocked
+    assert state["projects"][0]["status"] == "active"
+    assert state["projects"][1]["status"] == "active"
+    assert state["projects"][0].get("completion_blocked")
+    assert state["projects"][1].get("completion_blocked")
+
+
 if __name__ == "__main__":
     for fn in [
         test_valid_effect_passes_validation,

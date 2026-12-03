@@ -32,11 +32,11 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import effects
-from store import ENGINE_HOME, STATE_FILE, place_words, read_shape_errors, \
-    split_argv
+from store import (ENGINE_HOME, STATE_FILE, HomeLockBusy, configure_stdio,
+                   place_words, read_shape_errors, split_argv,
+                   standalone_home_lock, write_text_atomic)
 from store import load_state as _store_load
 from store import save_state as _store_save
-from store import HomeLockBusy, standalone_home_lock
 
 PENDING_COMMENT = "# edit freely: delete or fix lines, then: python src/ingest.py --apply <this file>"
 
@@ -60,11 +60,17 @@ def faction_tokens(state):
     names two factions names neither; place-name words name no one — but
     district words stay matchable, because notes say "the Mint" when they
     mean the faction nicknamed after the district."""
-    aliases = state.get("aliases") or _DEFAULT_ALIASES
+    if "aliases" in (state or {}) and isinstance(state["aliases"], dict):
+        aliases = state["aliases"]
+    else:
+        aliases = _DEFAULT_ALIASES
     city = place_words(state, include_districts=False)
     table = {}
-    for f in state["factions"]:
-        extra = aliases.get(f["id"], [])
+    for f in (state or {}).get("factions") or []:
+        if not isinstance(f, dict) or not f.get("id"):
+            continue
+        fid = str(f["id"])
+        extra = aliases.get(fid, [])
         if isinstance(extra, str):
             # a scalar alias (mint: ferrand) is that ONE word — joining it
             # raw would iterate its letters and the alias would never
@@ -74,8 +80,8 @@ def faction_tokens(state):
         elif not isinstance(extra, list):
             extra = []
         joined = " ".join(str(w) for w in extra)
-        words = _words(f["id"]) | _words(f["name"]) | _words(joined)
-        table[f["id"]] = words - _STOPWORDS - city
+        words = _words(fid) | _words(str(f.get("name") or "")) | _words(joined)
+        table[fid] = words - _STOPWORDS - city
     owners = {}
     for fid, toks in table.items():
         for t in toks:
@@ -110,14 +116,14 @@ def extract(notes_text, state):
 
 
 def write_pending(proposals, path):
-    """Write the DM-editable queue: {week, proposals} with the edit-me comment on top."""
+    """Write the DM-editable queue atomically: {week, proposals} with the
+    edit-me comment on top."""
     week = proposals[0]["week"] if proposals else None
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(PENDING_COMMENT + "\n")
-        yaml.safe_dump(
-            {"week": week, "proposals": [{"actor": p["actor"], "text": p["text"]} for p in proposals]},
-            f, sort_keys=False, allow_unicode=True, width=100,
-        )
+    body = PENDING_COMMENT + "\n" + yaml.safe_dump(
+        {"week": week, "proposals": [{"actor": p["actor"], "text": p["text"]} for p in proposals]},
+        sort_keys=False, allow_unicode=True, width=100,
+    )
+    write_text_atomic(path, body)
     return path
 
 
@@ -125,8 +131,10 @@ def read_pending(path):
     """Parse a pending file back; the leading comment is just a YAML comment."""
     with open(path, encoding="utf-8") as f:
         doc = yaml.safe_load(f)
-    if not doc:
+    if doc is None:
         doc = {}
+    elif not isinstance(doc, dict):
+        raise ValueError(f"{path} is not a YAML mapping")
     doc.setdefault("week", None)
     doc.setdefault("proposals", [])
     return doc
@@ -195,7 +203,10 @@ def save_state(state, path):
 
 
 def main(argv):
+    configure_stdio()
     values, rest = split_argv(argv, "--state")
+    force = "--force" in rest
+    rest = [a for a in rest if a != "--force"]
     state_path = values.get("--state", STATE_FILE)
     if "--apply" in rest:
         i = rest.index("--apply")
@@ -205,17 +216,12 @@ def main(argv):
             return 2
         try:
             pending = read_pending(paths[0])
-            # --apply against the SHARED engine home (the default --state)
-            # claims the home's cross-process lock (ticket 26) so it cannot
-            # interleave with a studio week/forecast job or another
-            # standalone run; an explicit --state target is the caller's
-            # own file and needs no claim.
             applies_to_home = pathlib.Path(state_path).resolve() == \
                 pathlib.Path(STATE_FILE).resolve()
             with standalone_home_lock() if applies_to_home \
                     else contextlib.nullcontext():
                 n = apply(pending, state_path)
-        except (OSError, yaml.YAMLError) as e:
+        except (OSError, ValueError, yaml.YAMLError) as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
         except HomeLockBusy as e:
@@ -226,7 +232,7 @@ def main(argv):
         print(f"merged {n} events")
         return 0
     if len(rest) != 1:
-        print("usage: python src/ingest.py <notes.md>  |  python src/ingest.py --apply <pending.yml>  [--state <state.yaml>]", file=sys.stderr)
+        print("usage: python src/ingest.py <notes.md> [--force]  |  python src/ingest.py --apply <pending.yml>  [--state <state.yaml>]", file=sys.stderr)
         return 2
     try:
         notes_text = pathlib.Path(rest[0]).read_text(encoding="utf-8")
@@ -238,9 +244,6 @@ def main(argv):
         print(f"error: {state_path} is empty or not a mapping",
               file=sys.stderr)
         return 1
-    # extract dates every proposal the clock's week + 1: a hand-edited
-    # state without meta.clock.week KeyError'd here — refuse naming the
-    # shape instead (ticket 65)
     shape = read_shape_errors(state)
     if shape:
         for e in shape:
@@ -248,11 +251,20 @@ def main(argv):
         return 1
     proposals = extract(notes_text, state)
     if not proposals:
-        print(f"no bullet lines found in {argv[0]}", file=sys.stderr)
+        print(f"no bullet lines found in {rest[0]}", file=sys.stderr)
         return 1
     week = proposals[0]["week"]
     out = ENGINE_HOME / f"pending-week-{week}.yml"
-    write_pending(proposals, out)
+    try:
+        with standalone_home_lock():
+            if out.exists() and not force:
+                print(f"refusing: {out} already exists — pass --force to overwrite",
+                      file=sys.stderr)
+                return 1
+            write_pending(proposals, out)
+    except HomeLockBusy as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 4
     print(f"{out} ({len(proposals)} proposals)")
     return 0
 

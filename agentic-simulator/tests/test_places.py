@@ -183,7 +183,8 @@ def test_scheduler_place_mentions_do_not_activate_similar_factions():
     act = scheduler.activation(s)
     assert act["weir_wardens"]["act"] is False, \
         "a mention of the place must not activate the faction named after it"
-    assert act["sweth_crown"]["act"] is True, "the actor acts again"
+    assert act["sweth_crown"]["act"] is False, \
+        "self-mention in the actor's own event must not trigger targeted last week"
     # a vs-target still activates across levels: the crown was targeted
     s["events"] = [{"week": 4, "actor": "weir_wardens",
                     "text": "The wardens refused the crown's levy.",

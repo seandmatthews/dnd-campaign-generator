@@ -145,7 +145,8 @@ def _validate_project_effect(effect, state):
         return [(f"project {pid!r} is {status} — terminal projects take no "
                  "session effects")]
     after = effect.get("after")
-    if effect["type"] == "set_project_progress":
+    etype = _s(effect.get("type"))
+    if etype == "set_project_progress":
         if not isinstance(after, int) or isinstance(after, bool):
             if isinstance(after, str) and after.strip().lstrip("-").isdigit():
                 after = int(after.strip())
@@ -156,6 +157,8 @@ def _validate_project_effect(effect, state):
             return [f"after {after!r} is outside 0..{target}"]
         expected = effect.get("expected_before")
         if expected not in (None, ""):
+            if isinstance(expected, bool):
+                return [f"expected_before {expected!r} is not an integer"]
             try:
                 expected = int(expected)
             except (TypeError, ValueError):
@@ -202,6 +205,8 @@ def validate_effect(effect, state):
         errs.append(f"week {week!r} is not a non-negative integer")
     if etype in PROJECT_EFFECT_TYPES:
         errs.extend(_validate_project_effect(effect, state))
+        if not _s(effect.get("reason")):
+            errs.append("missing reason (the event's text — why did this happen?)")
         return errs
     if etype not in EFFECT_TYPES:
         errs.append(f"unknown type {etype!r} (use one of {', '.join(EFFECT_TYPES)})")
@@ -243,18 +248,22 @@ def validate_effect(effect, state):
     return errs
 
 
-def _apply_one(state, effect, week):
+def _apply_one(state, effect, week, default_source=None):
     """Mutate state for one already-validated effect: the value change plus
     exactly one sourced event. Returns the event. Every string written is
     the stripped one validation saw (_s) — a padded `field: " goal "` used
-    to validate clean and then write a `" goal "` key."""
+    to validate clean and then write a `" goal "` key. Project completion
+    runs ONCE post-batch in apply_effects() so simultaneous completions are
+    checked together rather than by iteration order."""
     import projects as _projects
     eid = _s(effect.get("id"))
-    if effect["type"] in PROJECT_EFFECT_TYPES:
+    etype = _s(effect.get("type"))
+    src = _s(effect.get("source")) or default_source
+    if etype in PROJECT_EFFECT_TYPES:
         pid = _s(effect.get("project_id"))
         project = _projects.find_project(state, pid)
         owner = project.get("faction_id")
-        if effect["type"] == "set_project_progress":
+        if etype == "set_project_progress":
             before = project.get("progress", 0)
             project["progress"] = int(effect["after"])
             detail = (f"progress {before} -> {project['progress']} "
@@ -268,17 +277,15 @@ def _apply_one(state, effect, week):
             "week": week,
             "actor": owner,
             "project_id": pid,
-            "text": f"{effect['reason']} ({detail})",
+            "text": f"{_s(effect.get('reason'))} ({detail})",
             "effect": eid,
             "internal": True,
         }
-        if effect.get("source"):
-            ev["source"] = str(effect["source"])
+        if src:
+            ev["source"] = str(src)
         state.setdefault("events", []).append(ev)
         state.setdefault("meta", {}).setdefault("applied_effects", []) \
             .append(eid)
-        # routes through the shared completion pass (see module docstring)
-        _projects.completion_pass(state, week)
         return ev
     # the SAME identity rules as validation: faction_map keys are str(id),
     # so a numeric id in a hand-edited state resolves identically on both
@@ -288,7 +295,7 @@ def _apply_one(state, effect, week):
         raise LookupError(f"faction {effect['faction_id']!r} vanished "
                           "between validation and application")
     fid = str(faction["id"])
-    if effect["type"] == "set_resource":
+    if etype == "set_resource":
         faction.setdefault("resources", {})[_s(effect["resource"])] = \
             _s(effect["after"])
     else:
@@ -296,12 +303,12 @@ def _apply_one(state, effect, week):
     ev = {
         "week": week,
         "actor": fid,
-        "text": str(effect["reason"]).strip(),
+        "text": _s(effect.get("reason")),
         "effect": eid,
         "internal": True,
     }
-    if effect.get("source"):
-        ev["source"] = str(effect["source"])
+    if src:
+        ev["source"] = str(src)
     state.setdefault("events", []).append(ev)
     state.setdefault("meta", {}).setdefault("applied_effects", []) \
         .append(eid)
@@ -334,17 +341,17 @@ def _describe(effect):
     return f"{etype} on {target}"
 
 
-def apply_effects(state, effects, week=None):
+def apply_effects(state, effects, week=None, default_source=None):
     """All-or-nothing over an EVOLVING candidate: each effect is validated
-    against the state its predecessors in the batch produced (a completion
-    mid-batch makes a later `set_project_status: active` a refusal, and a
-    second write to the same resource sees the first's result), and the
-    real state is mutated only after the whole batch validates. Already-
-    applied ids are skipped (dedup), so re-applying a session record
+    against the state its predecessors in the batch produced, and the real
+    state is mutated only after the whole batch validates. Project completion
+    runs ONCE post-batch so simultaneous completions are checked together.
+    Already-applied ids are skipped (dedup), so re-applying a session record
     changes nothing twice; an id duplicated WITHIN one batch refuses the
     whole batch naming each colliding effect. Returns (applied_count,
-    errors). Nothing is written here — the caller owns saving
-    (ingest.apply, the CLI's --apply, or the studio's publication path)."""
+    errors). Nothing is written here — the caller owns saving."""
+    if effects is not None and not isinstance(effects, list):
+        return 0, [f"effects must be a list, not {effects!r}"]
     known_ids = set(state.get("meta", {}).get("applied_effects") or [])
     errors = []
     todo = []
@@ -377,15 +384,38 @@ def apply_effects(state, effects, week=None):
     if errors:
         return 0, errors
     import copy as _copy
+    import projects as _projects
     candidate = _copy.deepcopy(state)
+    touched_projects = False
+    last_project_week = None
+    pending_completion = set()
     for i, effect in enumerate(todo):
+        etype = _s(effect.get("type"))
+        pid = _s(effect.get("project_id"))
+        if etype in PROJECT_EFFECT_TYPES and pid in pending_completion:
+            return 0, errors + [
+                f"effect {str(effect.get('id') or i + 1)}: project {pid!r} "
+                "already reached target earlier in this batch and is pending "
+                "completion — cannot modify it again in the same batch"]
         errs = validate_effect(effect, candidate)
         if errs:
             return 0, errors + [f"effect {str(effect.get('id') or i + 1)}: {e}"
                                 for e in errs]
-        _apply_one(candidate, effect, _effect_week(effect, week, candidate))
+        ew = _effect_week(effect, week, candidate)
+        _apply_one(candidate, effect, ew, default_source=default_source)
+        if etype in PROJECT_EFFECT_TYPES:
+            touched_projects = True
+            last_project_week = ew
+            proj = _projects.find_project(candidate, pid)
+            if proj is not None and proj.get("status", "active") == "active" \
+                    and proj.get("progress", 0) >= proj.get(
+                        "target", _projects.DEFAULT_TARGET):
+                pending_completion.add(pid)
     for effect in todo:
-        _apply_one(state, effect, _effect_week(effect, week, state))
+        _apply_one(state, effect, _effect_week(effect, week, state),
+                   default_source=default_source)
+    if touched_projects:
+        _projects.completion_pass(state, last_project_week)
     return len(todo), []
 
 
@@ -434,13 +464,21 @@ def apply_session_record(record, state):
             errors.append(f"record week {raw_week!r} is not a non-negative "
                           "integer (a digit string like '8' is coerced)")
     # validate everything up front (against the pre-application state)
-    known = {f["id"] for f in state.get("factions", [])} | {"world"}
+    known = set(faction_map(state).keys()) | {"world"}
     place_ids = {p["id"] for p in places_of(state or {})}
-    for i, ev in enumerate(record.get("events") or []):
+    raw_events = record.get("events")
+    if raw_events is not None and not isinstance(raw_events, list):
+        errors.append(f"events must be a list, not {raw_events!r}")
+        raw_events = []
+    raw_effects = record.get("effects")
+    if raw_effects is not None and not isinstance(raw_effects, list):
+        errors.append(f"effects must be a list, not {raw_effects!r}")
+        raw_effects = []
+    for i, ev in enumerate(raw_events or []):
         if not isinstance(ev, dict):
             errors.append(f"event {i + 1}: not a mapping")
             continue
-        actor = str(ev.get("actor") or "world")
+        actor = str(ev.get("actor") or "world").strip()
         text = str(ev.get("text") or "").strip()
         if actor not in known:
             errors.append(f"event {i + 1}: unknown actor {actor!r}")
@@ -477,7 +515,7 @@ def apply_session_record(record, state):
                         f"event {i + 1}: unknown place id {u!r}"
                         + (f" (ids match exactly — did you mean "
                            f"{exact_case!r}?)" if exact_case else ""))
-    for i, effect in enumerate(record.get("effects") or []):
+    for i, effect in enumerate(raw_effects or []):
         if not isinstance(effect, dict):
             errors.append(f"effect {i + 1}: not a mapping")
             continue
@@ -486,14 +524,14 @@ def apply_session_record(record, state):
                           "missing source provenance")
     if errors:
         return 0, 0, errors
-    applied, effect_errors = apply_effects(state, record.get("effects") or [],
-                                           week=week)
+    applied, effect_errors = apply_effects(state, raw_effects or [],
+                                           week=week, default_source=source)
     errors.extend(effect_errors)
     if errors:
         return 0, 0, errors
     events = 0
-    for ev in record.get("events") or []:
-        actor = str(ev.get("actor") or "world")
+    for ev in raw_events or []:
+        actor = str(ev.get("actor") or "world").strip()
         text = str(ev["text"]).strip()
         # validated above: every explicit event week coerces, a missing one
         # takes the record's resolved week — never None

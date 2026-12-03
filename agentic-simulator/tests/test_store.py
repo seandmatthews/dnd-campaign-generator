@@ -138,6 +138,59 @@ def test_save_state_never_truncates_on_permanent_failure():
     print("  store: permanent failure raises, destination intact  OK")
 
 
+def test_validate_state_catches_null_containers_and_week_zero():
+    """Ticket 84: validate_state rejects null containers (secret: null,
+    rumors: null, completion.effects: null), scalar districts, non-string
+    knows, and negative weeks, while accepting week: 0 transmissions."""
+    import copy
+    import pytest
+
+    base = {
+        "meta": {"clock": {"week": 1}},
+        "city": {"name": "Testburg", "districts": ["harbor", "docks"]},
+        "factions": [{
+            "id": "a", "name": "Guild A", "goal": "Prosper",
+            "resources": {"coin": "low", "muscle": "low", "legitimacy": "low"},
+            "knows": ["Harbor tolls rose"],
+            "secret": "Hidden ledger",
+        }],
+        "events": [{"week": 1, "actor": "a", "text": "Guild A audited tolls."}],
+        "rumors": [{
+            "id": "rumor_0001", "born_week": 0, "origin": "a",
+            "claim": "Tolls rose", "truth": True, "fidelity": "reliable",
+            "heard_by": ["a"],
+            "transmissions": [{
+                "week": 0, "from": "a", "to": "b",
+                "fidelity_before": "eyewitness", "fidelity_after": "reliable",
+            }],
+        }],
+        "projects": [{
+            "id": "p1", "faction_id": "a", "title": "Bridge",
+            "objective": "Span river", "status": "active",
+            "progress": 0, "target": 3, "visibility": "public",
+            "completion": {"text": "Done", "effects": []},
+        }],
+    }
+    # week: 0 transmission is VALID
+    validate_state(base)
+
+    # Null / malformed cases MUST raise ValueError
+    cases = [
+        lambda d: d["factions"][0].__setitem__("secret", None),
+        lambda d: d.__setitem__("rumors", None),
+        lambda d: d["projects"][0]["completion"].__setitem__("effects", None),
+        lambda d: d["city"].__setitem__("districts", "harbor"),
+        lambda d: d["factions"][0].__setitem__("knows", [123]),
+        lambda d: d["meta"]["clock"].__setitem__("week", -1),
+        lambda d: d["rumors"][0]["transmissions"][0].__setitem__("week", "three"),
+    ]
+    for mutate in cases:
+        bad = copy.deepcopy(base)
+        mutate(bad)
+        with pytest.raises(ValueError):
+            validate_state(bad)
+
+
 if __name__ == "__main__":
     for fn in [
         test_save_load_round_trip,
@@ -145,6 +198,7 @@ if __name__ == "__main__":
         test_validate_state_names_the_first_missing_piece,
         test_save_state_retries_a_windows_sharing_violation,
         test_save_state_never_truncates_on_permanent_failure,
+        test_validate_state_catches_null_containers_and_week_zero,
     ]:
         fn()
     print("all store tests passed")

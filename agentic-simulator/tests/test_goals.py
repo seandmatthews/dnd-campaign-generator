@@ -206,6 +206,29 @@ def test_cli_refuses_an_invalid_state_before_any_spend():
         assert rc == 1 and not op.exists()
 
 
+def test_digest_uses_newest_rumors():
+    """Ticket 84: goals.digest() includes the RUMOR_WINDOW newest live rumors
+    (not the oldest 20), and non-list updates fails cleanly without crashing."""
+    s = {
+        "meta": {"clock": {"week": 30, "season": "autumn"}},
+        "city": {"name": "Testburg"},
+        "factions": [{"id": "mint", "name": "Mint", "kind": "guild",
+                      "goal": "Hold coin", "resources": {"coin": "low"}}],
+        "events": [],
+        "rumors": [
+            {"id": f"rumor_{i:04d}", "claim": f"claim-{i}", "fidelity": "reliable"}
+            for i in range(1, 31)
+        ],
+    }
+    d = goals.digest(s)
+    claims = [r["claim"] for r in d["rumors"]]
+    assert len(claims) == goals.RUMOR_WINDOW
+    assert claims[0] == "claim-11" and claims[-1] == "claim-30", claims
+
+    updates, findings = goals.propose_updates(s, lambda _p: "updates: 'not-a-list'")
+    assert updates == [] and findings
+
+
 if __name__ == "__main__":
     for fn in [
         test_valid_update_kept_with_cited_reason,

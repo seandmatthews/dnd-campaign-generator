@@ -165,10 +165,14 @@ def test_numeric_id_state_resolves_consistently_past_the_gate():
          "goal": "account for it", "resources": {"coin": "low"},
          "disposition": {}, "knows": []},
     ])
-    s["events"] = [{"week": 4, "actor": 123,
-                    "text": "the Numerate Guild moved on the Second Ledger",
-                    "contested": True, "vs": 456, "outcome": "succeeded",
-                    "margin": 1}]
+    s["events"] = [
+        {"week": 4, "actor": 123,
+         "text": "the Numerate Guild moved on the Second Ledger",
+         "contested": True, "vs": 456, "outcome": "succeeded", "margin": 1},
+        {"week": 4, "actor": 456,
+         "text": "the Second Ledger challenged the Numerate Guild",
+         "contested": True, "vs": 123, "outcome": "failed", "margin": -1},
+    ]
     act = scheduler.activation(s)  # used to TypeError at len(<int id>)
     assert set(act) == {123, 456} and all(v["act"] for v in act.values()), \
         "both factions activate (founding-week touch)"

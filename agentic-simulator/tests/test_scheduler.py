@@ -289,6 +289,22 @@ def test_real_world_fixture():
     print("  real fixture: week 3 all act; at week 2 reliquary holds  OK")
 
 
+def test_self_mention_never_triggers_targeted():
+    """Ticket 84: a faction's own event text mentioning its own name or id
+    must NEVER grant '+2 targeted last week'."""
+    alpha = faction("iron_guild", "The Iron Guild",
+                    resources={"coin": "medium", "muscle": "medium", "legitimacy": "medium"})
+    beta = faction("salt_watch", "The Salt Watch",
+                   resources={"coin": "medium", "muscle": "medium", "legitimacy": "medium"})
+    st = state(3, [alpha, beta], [
+        {"week": 3, "actor": "iron_guild",
+         "text": "The Iron Guild audited iron_guild warehouses — succeeded, margin +2"},
+    ])
+    act = activation(st)
+    assert "targeted last week" not in act["iron_guild"]["reasons"], act["iron_guild"]
+    assert act["iron_guild"]["act"] is False, act["iron_guild"]
+
+
 if __name__ == "__main__":
     for fn in [
         test_targeted_last_week_activates,
@@ -301,6 +317,7 @@ if __name__ == "__main__":
         test_act_boundary_is_exactly_two,
         test_holds_returns_exactly_the_holders,
         test_real_world_fixture,
+        test_self_mention_never_triggers_targeted,
     ]:
         fn()
     print("all scheduler tests passed")

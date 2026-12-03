@@ -32,17 +32,33 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import events
-from store import faction_map, load_state, split_argv
+from store import configure_stdio, faction_map, load_state, split_argv
 
 _BAR = 2        # content tokens two events must share to count as a build-on
 _MAX_LINKS = 3  # build-on links rendered at most, walking back from the anchor
+_STOPWORDS = {
+    "that", "this", "with", "from", "into", "over", "under", "about", "after",
+    "before", "their", "them", "they", "have", "been", "were", "will", "would",
+    "could", "should", "through", "against", "between", "while", "where",
+    "when", "what", "which", "then", "than", "some", "more", "most", "only",
+    "also", "very", "just", "each", "both", "such", "week",
+}
 
 
 def find_event(state, week, actor):
-    for ev in state["events"]:
-        if ev["week"] == week and ev["actor"] == actor:
-            return ev
-    return None
+    """Return the primary recorded event for (week, actor), preferring a
+    resolved week action (carries 'outcome' or 'action') over a pre-ingested
+    session note when both share the same week and actor."""
+    fallback = None
+    for ev in (state or {}).get("events") or []:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("week") == week and ev.get("actor") == actor:
+            if ev.get("outcome") is not None or ev.get("action") is not None:
+                return ev
+            if fallback is None:
+                fallback = ev
+    return fallback
 
 
 def _name(state, actor):
@@ -53,24 +69,30 @@ def _name(state, actor):
 
 
 def _tokens(text):
-    """Content words: lowercase, split on non-letters, drop len<=3, fold plural s."""
+    """Content words: lowercase, split on non-letters, drop len<=3 and
+    stopwords, fold plural s."""
     out = set()
-    for w in re.split(r"[^a-z]+", text.lower()):
-        if len(w) > 3:
-            out.add(w[:-1] if len(w) >= 5 and w.endswith("s") else w)
+    for w in re.split(r"[^a-z]+", str(text or "").lower()):
+        if len(w) > 3 and w not in _STOPWORDS:
+            folded = w[:-1] if len(w) >= 5 and w.endswith("s") else w
+            if folded not in _STOPWORDS:
+                out.add(folded)
     return out
 
 
 def _best_buildon(state, week, toks):
     """Best earlier event sharing >= _BAR tokens; order (week desc, shared desc, actor asc)."""
     best_key, best = None, None
-    for ev in state["events"]:
-        if ev["week"] >= week:
+    for ev in (state or {}).get("events") or []:
+        if not isinstance(ev, dict):
+            continue
+        ew = ev.get("week")
+        if not isinstance(ew, int) or isinstance(ew, bool) or ew >= week:
             continue
         shared = len(toks & _tokens(events.action_text(ev)))
         if shared < _BAR:
             continue
-        key = (-ev["week"], -shared, ev["actor"])
+        key = (-ew, -shared, str(ev.get("actor") or ""))
         if best_key is None or key < best_key:
             best_key, best = key, ev
     return best
@@ -128,6 +150,7 @@ def why_cli(state, argv):
 
 
 def main(argv):
+    configure_stdio()
     """`python src/why.py <week> <actor> [--json] [--state PATH]` — --state
     reads that state file instead of the engine home's state.yaml
     (the studio's why route passes the campaign's own canon state, which

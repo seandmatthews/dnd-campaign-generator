@@ -294,9 +294,12 @@ def test_run_live_happy_path_writes_state_chronicle_and_replay():
     # ids are real-length on purpose — the scheduler drops single-letter
     # tokens, so a faction id "a" would silently hold
     s = state(4, [faction("mint"), faction("rival")])
-    s["events"] = [{"week": 4, "actor": "mint", "text": "mint moved on rival",
-                    "contested": True, "vs": "rival", "outcome": "succeeded",
-                    "margin": 1}]
+    s["events"] = [
+        {"week": 4, "actor": "mint", "text": "mint moved on rival",
+         "contested": True, "vs": "rival", "outcome": "succeeded", "margin": 1},
+        {"week": 4, "actor": "rival", "text": "rival pushed back on mint",
+         "contested": True, "vs": "mint", "outcome": "failed", "margin": -1},
+    ]
     tick.STATE_FILE.write_text(_yaml.safe_dump(s), encoding="utf-8")
     tick.llm.propose = lambda view, template, actor: {
         "actor": actor, "action": "mint trades with rival" if actor == "mint"
@@ -624,9 +627,12 @@ def test_budget_exhaustion_aborts_the_week_before_any_canon_write():
     # both factions activate (week 4 touched both) so the first proposal
     # actually runs and meets the ceiling
     s = state(4, [faction("mint"), faction("rival")])
-    s["events"] = [{"week": 4, "actor": "mint", "text": "mint moved on rival",
-                    "contested": True, "vs": "rival", "outcome": "succeeded",
-                    "margin": 1}]
+    s["events"] = [
+        {"week": 4, "actor": "mint", "text": "mint moved on rival",
+         "contested": True, "vs": "rival", "outcome": "succeeded", "margin": 1},
+        {"week": 4, "actor": "rival", "text": "rival pushed back on mint",
+         "contested": True, "vs": "mint", "outcome": "failed", "margin": -1},
+    ]
     tick.STATE_FILE.write_text(_yaml.safe_dump(s), encoding="utf-8")
 
     def spent(*a, **k):
@@ -890,6 +896,69 @@ def test_replay_verify_project_rule_version_mismatch_is_not_comparable():
         tick.REPLAY_DIR = saved_replay
         shutil.rmtree(root, ignore_errors=True)
     print("  replay trail: project rule version mismatch says not comparable  OK")
+
+
+def test_tick_abort_immutability_title_and_replay_guards(tmp_path):
+    """Ticket 84:
+    1. tick.run_live() leaves caller's state untouched on WeekAborted.
+    2. Early TITLE: line in narrator prose does not wipe out the prose body,
+       and '|'/'\\n' in action text are escaped in the Markdown table.
+    3. replay_verify() handles non-integer seed cleanly and restores resolve._rng.
+    """
+    import copy
+    import resolve
+    import yaml as _yaml
+
+    saved = (tick.ROOT, tick.STATE_FILE, tick.CHRONICLE_DIR, tick.REPLAY_DIR,
+             tick.llm.propose, tick.llm.narrate_week)
+    tick.ROOT = tmp_path
+    tick.STATE_FILE = tmp_path / "state.yaml"
+    tick.CHRONICLE_DIR = tmp_path / "chronicle"
+    tick.REPLAY_DIR = tmp_path / "replay"
+    try:
+        # 1. Caller state stays untouched on WeekAborted
+        s = state(0, [faction("mint"), faction("rival")])
+        tick.STATE_FILE.write_text(_yaml.safe_dump(s), encoding="utf-8")
+        snapshot = copy.deepcopy(s)
+        tick.llm.propose = lambda *a, **k: (_ for _ in ()).throw(
+            RuntimeError("provider down"))
+        try:
+            tick.run_live(s)
+            raise AssertionError("expected WeekAborted")
+        except tick.WeekAborted:
+            pass
+        assert s == snapshot, "caller state must stay untouched after WeekAborted"
+
+        # 2. Early TITLE: preserves prose; '|' in action is escaped in table
+        tick.llm.narrate_week = lambda *a, **k: (
+            "TITLE: Early Banner\nThe quay stayed quiet all week.\n\n[truncated]"
+        )
+        out_path = tick.write_chronicle(
+            s, 1,
+            [{"actor": "mint", "action": "Pay | audit\ntolls",
+              "roll": 12, "bonus": 1, "dc": 12, "contested": False,
+              "margin": 1, "success": True}],
+        )
+        txt = out_path.read_text(encoding="utf-8")
+        assert "# Week 1 — Early Banner" in txt, txt
+        assert "The quay stayed quiet all week." in txt, txt
+        assert "[truncated]" in txt, txt
+        assert "Pay \\| audit tolls" in txt, txt
+
+        # 3. replay_verify rejects non-int seed cleanly & restores resolve._rng
+        bad_replay = tmp_path / "bad-seed.yaml"
+        bad_replay.write_text(_yaml.safe_dump({
+            "rule_version": resolve.RULE_VERSION,
+            "week": 1, "seed": "not-an-int",
+            "proposals": [], "outcomes": [],
+        }), encoding="utf-8")
+        sentinel_rng = resolve._rng
+        ok, msg = tick.replay_verify(bad_replay)
+        assert not ok and "seed" in msg, msg
+        assert resolve._rng is sentinel_rng
+    finally:
+        (tick.ROOT, tick.STATE_FILE, tick.CHRONICLE_DIR, tick.REPLAY_DIR,
+         tick.llm.propose, tick.llm.narrate_week) = saved
 
 
 if __name__ == "__main__":

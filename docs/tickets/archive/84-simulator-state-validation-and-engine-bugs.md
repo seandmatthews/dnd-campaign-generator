@@ -1,6 +1,6 @@
 # 84 — Fix simulator state validation, effects/projects/scheduler/tick/rumors/goals/ingest bugs
 
-**Status:** proposed
+**Status:** completed (2026-12-02)
 **Priority:** P2 — validator gaps crash ticks after LLM spend; `effects.py`/`projects.py`/`scheduler.py`/`goals.py`/`rumors.py` logic bugs; Windows standalone `UnicodeEncodeError`
 **Area:** `agentic-simulator/src/store.py`, `agentic-simulator/src/effects.py`, `agentic-simulator/src/projects.py`, `agentic-simulator/src/scheduler.py`, `agentic-simulator/src/tick.py`, `agentic-simulator/src/rumors.py`, `agentic-simulator/src/goals.py`, `agentic-simulator/src/consistency.py`, `agentic-simulator/src/why.py`, `agentic-simulator/src/ingest.py`, `agentic-simulator/src/events.py`
 **Found by:** adversarial review 2026-12-02
@@ -42,8 +42,24 @@
 
 ## Acceptance criteria
 
-- [ ] `validate_state()` rejects null containers (`secret: null`, `rumors: null`, `completion.effects: null`), scalar `districts`, non-string `knows`, and negative weeks, while accepting `week: 0` transmissions — pinned by `agentic-simulator/tests/test_store.py::test_validate_state_catches_null_containers_and_week_zero`
-- [ ] `effects.py` requires `reason` on project effects, handles padded `type`, preserves top-level `source`, and runs `completion_pass()` once post-batch — pinned by `agentic-simulator/tests/test_effects.py::test_effects_reason_source_and_post_batch_completion`
-- [ ] `projects.apply_operations()` is atomic on partial failure, rejects duplicate IDs/direct `completed`, and completes multi-effect projects missing `slot` — pinned by `agentic-simulator/tests/test_projects.py::test_projects_atomic_ops_create_guards_and_slot_uniqueness`
-- [ ] `scheduler.py` ignores a faction's own events for `targeted last week`; `goals.digest()` uses the 20 newest rumors; `rumors.spread()` reaches 4th+ factions and prevents deleted-ID collisions — pinned by `agentic-simulator/tests/test_scheduler.py::test_self_mention_never_triggers_targeted`, `test_goals.py::test_digest_uses_newest_rumors`, and `test_rumors.py::test_spread_no_starvation_and_monotonic_ids`
-- [ ] `tick.run_live()` leaves caller state untouched on `WeekAborted`, writes replays/chronicles atomically, preserves prose on early `TITLE:`, and `replay_verify` handles malformed seeds cleanly — pinned by `agentic-simulator/tests/test_tick.py::test_tick_abort_immutability_title_and_replay_guards`
+- [x] `validate_state()` rejects null containers (`secret: null`, `rumors: null`, `completion.effects: null`), scalar `districts`, non-string `knows`, and negative weeks, while accepting `week: 0` transmissions — pinned by `agentic-simulator/tests/test_store.py::test_validate_state_catches_null_containers_and_week_zero`
+- [x] `effects.py` requires `reason` on project effects, handles padded `type`, preserves top-level `source`, and runs `completion_pass()` once post-batch — pinned by `agentic-simulator/tests/test_effects.py::test_effects_reason_source_and_post_batch_completion`
+- [x] `projects.apply_operations()` is atomic on partial failure, rejects duplicate IDs/direct `completed`, and completes multi-effect projects missing `slot` — pinned by `agentic-simulator/tests/test_projects.py::test_projects_atomic_ops_create_guards_and_slot_uniqueness`
+- [x] `scheduler.py` ignores a faction's own events for `targeted last week`; `goals.digest()` uses the 20 newest rumors; `rumors.spread()` reaches 4th+ factions and prevents deleted-ID collisions — pinned by `agentic-simulator/tests/test_scheduler.py::test_self_mention_never_triggers_targeted`, `test_goals.py::test_digest_uses_newest_rumors`, and `test_rumors.py::test_spread_no_starvation_and_monotonic_ids`
+- [x] `tick.run_live()` leaves caller state untouched on `WeekAborted`, writes replays/chronicles atomically, preserves prose on early `TITLE:`, and `replay_verify` handles malformed seeds cleanly — pinned by `agentic-simulator/tests/test_tick.py::test_tick_abort_immutability_title_and_replay_guards`
+
+## Implementation notes (2026-12-02)
+
+- `agentic-simulator/src/store.py`:
+  - Tightened `validate_state()` and `read_shape_errors()` to reject explicit null containers (`secret: null`, `rumors: null`, `projects: null`, `completion.effects: null`, `meta.applied_effects: null`, `meta.rng_seeds: null`), malformed `places` entries, scalar `districts`, non-string `knows`/`name`/`goal`/`text`/`rumor.id`, negative `clock.week`, and non-int transmission `week` while accepting `week: 0`.
+  - Added call-time path helpers, `configure_stdio()` for UTF-8 Windows CLI output, strict truthiness check on `STUDIO_ENGINE_HOME_HELD`, and `write_text_atomic()` with `fsync` + 5-attempt Windows replace retry.
+- `agentic-simulator/src/effects.py`:
+  - Required non-empty `reason` on project effects, normalized padded `effect["type"]`, rejected `bool` as `expected_before`, validated `events`/`effects` list shapes, matched stringified faction IDs, forwarded top-level `source` into `apply_effects()`, and ran `completion_pass()` once post-batch (while rejecting same-batch status rewrites on projects already pushed to target).
+- `agentic-simulator/src/projects.py`:
+  - Made `apply_operations()` atomic via deep copy, checked `isinstance(op, dict)` before `.get()`, rejected duplicate IDs and direct `status: "completed"` on create, scoped `one_active_clause` to `active` creates, generated unique fallback slots (`slot-1`, `slot-2`, ...) in `completion_pass()`, rejected `work_project` on already-full projects, and guarded empty `state.yaml` in `_cmd_changes_locked()`.
+- `agentic-simulator/src/scheduler.py`, `rumors.py`, `goals.py`, `consistency.py`, `why.py`, `ingest.py`, `tick.py`:
+  - Guarded self-mentions (`ev.get("actor") != fid`), lowercased faction IDs, added Unicode/hyphenated tokenization and `sys.path.insert` in `scheduler.py`.
+  - Balanced `rumors.spread()` by fewest live rumors held (alphabetical tie-break), used monotonic max+1 rumor IDs, and added contested rivals to `heard_by` on wins too.
+  - Sliced newest 20 rumors (`[-RUMOR_WINDOW:]`) and guarded non-list `updates` in `goals.py`; folded/lowercased `place_words`/`generic_words` and honored explicit `generic_words: []` in `consistency.py`; filtered stopwords and preferred resolved week events in `why.py`; guarded `read_pending`/`faction_tokens`, honored explicit `aliases: {}`, and locked/atomically wrote `pending-week-*.yml` with `--force` protection in `ingest.py`.
+  - Deep-copied state in `tick.run_live()` so `WeekAborted` leaves caller state untouched, wrote replays/chronicles atomically, preserved prose on early `TITLE:` and `[truncated]`, escaped `|`/`\n` in chronicle tables, sorted resource ties deterministically, used monotonic `event_id`s, and validated `seed`/`margin` + restored `resolve._rng` in `replay_verify()`.
+- Verified with 275 passed tests in `agentic-simulator/tests`.

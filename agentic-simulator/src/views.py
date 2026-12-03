@@ -22,7 +22,7 @@ import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import projects
 import rumors
-from store import faction_map, faction_place, places_of, \
+from store import configure_stdio, faction_map, faction_place, places_of, \
     load_state, read_shape_errors, split_argv
 from store import STATE_FILE  # noqa: F401 — re-export, pinned by test_views.py
 
@@ -198,6 +198,7 @@ def public_facts(state):
 
 
 def main(argv):
+    configure_stdio()
     """`python src/views.py <faction_id> [--state PATH]`: print the view as
     YAML; 0 known faction, 2 unknown faction or bad args, 1 unreadable state."""
     args = argv

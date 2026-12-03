@@ -17,6 +17,7 @@ import contextlib
 import os
 import pathlib
 import re
+import sys
 import tempfile
 import time
 
@@ -33,6 +34,41 @@ DATA_ROOT = pathlib.Path(
     os.environ.get("CAMPAIGN_DATA_ROOT") or (ROOT.parent / "campaign-data"))
 ENGINE_HOME = DATA_ROOT / "engine-home"
 STATE_FILE = ENGINE_HOME / "state.yaml"
+_DEFAULT_DATA_ROOT = DATA_ROOT
+_DEFAULT_ENGINE_HOME = ENGINE_HOME
+_DEFAULT_STATE_FILE = STATE_FILE
+
+
+def data_root() -> pathlib.Path:
+    if DATA_ROOT != _DEFAULT_DATA_ROOT:
+        return DATA_ROOT
+    return pathlib.Path(
+        os.environ.get("CAMPAIGN_DATA_ROOT") or (ROOT.parent / "campaign-data"))
+
+
+def engine_home() -> pathlib.Path:
+    if ENGINE_HOME != _DEFAULT_ENGINE_HOME:
+        return ENGINE_HOME
+    return data_root() / "engine-home"
+
+
+def state_file() -> pathlib.Path:
+    if STATE_FILE != _DEFAULT_STATE_FILE:
+        return STATE_FILE
+    return engine_home() / "state.yaml"
+
+
+def configure_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 with replacement on standalone CLI
+    entry points so Windows cp1252 consoles never raise UnicodeEncodeError on
+    em-dashes or ellipses."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
@@ -63,7 +99,19 @@ RUMOR_FIDELITY = ("eyewitness", "reliable", "hearsay", "dead")
 # studio job (or another standalone run) holds it.
 
 HOME_LOCK_FILE = ENGINE_HOME / ".engine-home.lock"
+_DEFAULT_HOME_LOCK_FILE = HOME_LOCK_FILE
 STUDIO_ENGINE_HOME_HELD = "STUDIO_ENGINE_HOME_HELD"
+
+
+def home_lock_file() -> pathlib.Path:
+    if HOME_LOCK_FILE != _DEFAULT_HOME_LOCK_FILE:
+        return HOME_LOCK_FILE
+    return engine_home() / ".engine-home.lock"
+
+
+def _studio_home_held() -> bool:
+    val = str(os.environ.get(STUDIO_ENGINE_HOME_HELD) or "").strip().lower()
+    return val in ("1", "true", "yes")
 
 try:
     import fcntl as _fcntl
@@ -92,16 +140,17 @@ def standalone_home_lock():
     HomeLockBusy when another process holds the home — refuse, never
     queue: a standalone run silently waiting out a half-hour studio week
     is a surprise nobody asked for."""
-    if _FILE_LOCK == "none" or os.environ.get(STUDIO_ENGINE_HOME_HELD):
+    if _FILE_LOCK == "none" or _studio_home_held():
         yield
         return
+    lock_file = home_lock_file()
     try:
-        HOME_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(HOME_LOCK_FILE, "a+b")  # noqa: SIM115 — held for the run,
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_file, "a+b")  # noqa: SIM115 — held for the run,
         # unlocked and closed by the finally below
     except OSError as e:
         raise HomeLockBusy(
-            f"the engine home lock {HOME_LOCK_FILE} cannot be opened ({e})"
+            f"the engine home lock {lock_file} cannot be opened ({e})"
             " — refusing rather than risk racing a studio run")
     try:
         try:
@@ -114,12 +163,12 @@ def standalone_home_lock():
             raise HomeLockBusy(
                 "the engine home is busy — another process (a studio week "
                 "or forecast job, or another standalone run) holds "
-                f"{HOME_LOCK_FILE}. Wait for it to finish before running "
+                f"{lock_file}. Wait for it to finish before running "
                 "standalone against the shared engine home.")
         # boot sweep: a previous run the watchdog SIGKILL'd leaves its
         # save_state tmp behind forever (the finally never runs) — clear it
         # now that THIS run alone owns the home (sweep_tmp_litter)
-        sweep_tmp_litter(HOME_LOCK_FILE.parent)
+        sweep_tmp_litter(lock_file.parent)
         try:
             yield
         finally:
@@ -139,7 +188,7 @@ def home_lock_held() -> bool:
     if _FILE_LOCK == "none":
         return False
     try:
-        fh = open(HOME_LOCK_FILE, "a+b")  # noqa: SIM115 — probe: closed
+        fh = open(home_lock_file(), "a+b")  # noqa: SIM115 — probe: closed
         # within this function
     except OSError:
         return False
@@ -187,7 +236,7 @@ def faction_map(state):
 
 
 def load_state(path=None):
-    with open(path or STATE_FILE, encoding="utf-8") as f:
+    with open(path or state_file(), encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 
@@ -281,9 +330,6 @@ def validate_state(state):
     if not places:
         raw_places = state.get("places")
         if isinstance(raw_places, list) and raw_places:
-            # a nonempty list that normalizes to nothing is a MALFORMED
-            # list, not a missing one — naming the legacy city here would
-            # tell the author to add data they already have
             raise ValueError(
                 f"places has {len(raw_places)} entr"
                 f"{'y' if len(raw_places) == 1 else 'ies'} but none is "
@@ -294,6 +340,17 @@ def validate_state(state):
             "no places: set places: [{name: ...}, ...] (a city, its wider "
             "world — anything factions belong to), or the legacy "
             "city.name")
+    if "places" in state:
+        raw_places = state["places"]
+        if not isinstance(raw_places, list):
+            raise ValueError(
+                f"places must be a list of place mappings, not {raw_places!r}")
+        for idx, rp in enumerate(raw_places):
+            if not isinstance(rp, dict) or not isinstance(rp.get("name"), str) \
+                    or not rp["name"].strip():
+                raise ValueError(
+                    f"places entry {idx + 1} must be a mapping with a "
+                    f"non-empty string name, not {rp!r}")
     seen_ids = set()
     for p in places:
         pid = p["id"]
@@ -302,11 +359,29 @@ def validate_state(state):
                 f"two places collapse to the same id '{pid}' — give them "
                 "distinct names or explicit ids")
         seen_ids.add(pid)
+        if "districts" in p:
+            dists = p["districts"]
+            if not isinstance(dists, list) or not all(
+                    isinstance(d, str) and d.strip() for d in dists):
+                raise ValueError(
+                    f"place '{pid}' districts must be a list of non-empty "
+                    f"strings (or omitted), not {dists!r}")
     meta = state.get("meta")
     clock = meta.get("clock") if isinstance(meta, dict) else None
     week = clock.get("week") if isinstance(clock, dict) else None
     if not isinstance(week, int) or isinstance(week, bool):
         raise ValueError(f"meta.clock.week is {week!r}, not an integer")
+    if week < 0:
+        raise ValueError(f"meta.clock.week is {week!r}, must be >= 0")
+    if isinstance(meta, dict) and "applied_effects" in meta \
+            and not isinstance(meta["applied_effects"], list):
+        raise ValueError(
+            f"meta.applied_effects must be a list, not "
+            f"{meta['applied_effects']!r}")
+    if isinstance(meta, dict) and "rng_seeds" in meta \
+            and not isinstance(meta["rng_seeds"], dict):
+        raise ValueError(
+            f"meta.rng_seeds must be a mapping, not {meta['rng_seeds']!r}")
     rules = meta.get("rules") if isinstance(meta, dict) else None
     if rules is not None and not isinstance(rules, dict):
         raise ValueError(
@@ -352,12 +427,16 @@ def validate_state(state):
                 "id: the scheduler, the resolver, and the rumor mill all "
                 "key on it, and a duplicate silently merges their weeks")
         seen_fids.add(fid)
-        if not str(f.get("name") or "").strip():
-            raise ValueError(f"faction '{fid}' needs a non-empty name — "
-                             "the scheduler and the inspect view read it")
-        if not str(f.get("goal") or "").strip():
-            raise ValueError(f"faction '{fid}' needs a non-empty goal — "
-                             "the chronicle's state summary reads it")
+        if not isinstance(f.get("name"), str) or not f["name"].strip():
+            raise ValueError(f"faction '{fid}' needs a non-empty name (text) "
+                             "— the scheduler and the inspect view read it")
+        if not isinstance(f.get("goal"), str) or not f["goal"].strip():
+            raise ValueError(f"faction '{fid}' needs a non-empty goal (text) "
+                             "— the chronicle's state summary reads it")
+        if "secret" in f and not isinstance(f["secret"], str):
+            raise ValueError(
+                f"faction '{fid}' secret must be a string (or omitted), not "
+                f"{f['secret']!r}")
         resources = f.get("resources")
         if not isinstance(resources, dict):
             raise ValueError(f"faction '{fid}' needs a resources mapping "
@@ -374,10 +453,12 @@ def validate_state(state):
                              "hand-written `disposition:` (null) defeats "
                              "every .get() default that reads it; delete "
                              "the key or give it faction_id: posture entries")
-        if "knows" in f and not isinstance(f["knows"], list):
-            raise ValueError(f"faction '{fid}' knows must be a list, not "
-                             f"{f['knows']!r} — delete the key or list the "
-                             "facts it knows")
+        if "knows" in f:
+            if not isinstance(f["knows"], list) or not all(
+                    isinstance(k, str) for k in f["knows"]):
+                raise ValueError(
+                    f"faction '{fid}' knows must be a list of strings, not "
+                    f"{f['knows']!r} — delete the key or list the facts it knows")
         place = f.get("place")
         if place is not None and place not in seen_ids:
             raise ValueError(
@@ -424,10 +505,14 @@ def validate_state(state):
             raise ValueError(f"event {i + 1} needs a non-empty actor — the "
                              "rumor mill reads it (world events never spawn "
                              "rumors but still carry the key)")
-        if not str(ev.get("text") or "").strip():
-            raise ValueError(f"event {i + 1} needs non-empty text")
-    rumors_list = state.get("rumors")
-    if rumors_list is not None:
+        if not isinstance(ev.get("text"), str) or not ev["text"].strip():
+            raise ValueError(f"event {i + 1} needs non-empty text (string)")
+        if "place_ids" in ev and ev["place_ids"] is not None \
+                and not isinstance(ev["place_ids"], list):
+            raise ValueError(
+                f"event {i + 1} place_ids must be a list, not {ev['place_ids']!r}")
+    if "rumors" in state:
+        rumors_list = state["rumors"]
         if not isinstance(rumors_list, list):
             raise ValueError(f"rumors must be a list, not {rumors_list!r}")
         for i, r in enumerate(rumors_list):
@@ -438,6 +523,9 @@ def validate_state(state):
             if missing:
                 raise ValueError(f"rumor {i + 1} is missing "
                                  f"{', '.join(missing)}")
+            if not isinstance(r.get("id"), str):
+                raise ValueError(
+                    f"rumor {i + 1} id must be a string, not {r.get('id')!r}")
             if r.get("fidelity") not in RUMOR_FIDELITY:
                 raise ValueError(
                     f"rumor {i + 1} fidelity {r.get('fidelity')!r} is not "
@@ -475,14 +563,40 @@ def validate_state(state):
                         f"rumor {i + 1} transmission {j + 1} is not a "
                         f"mapping, not {t!r} — views.heard reads every "
                         "field")
-                tmiss = [k for k in ("week", "from", "to",
+                t_week = t.get("week")
+                if not isinstance(t_week, int) or isinstance(t_week, bool) \
+                        or t_week < 0:
+                    raise ValueError(
+                        f"rumor {i + 1} transmission {j + 1} week must be a "
+                        f"non-negative integer, not {t_week!r}")
+                tmiss = [k for k in ("from", "to",
                                      "fidelity_before", "fidelity_after")
-                         if not str(t.get(k) or "").strip()]
+                         if not isinstance(t.get(k), str) or not t[k].strip()]
                 if tmiss:
                     raise ValueError(
                         f"rumor {i + 1} transmission {j + 1} is missing "
                         f"{', '.join(tmiss)} — views.heard reads every "
                         "field")
+    if "projects" in state:
+        projects_list = state["projects"]
+        if not isinstance(projects_list, list):
+            raise ValueError(
+                f"projects must be a list, not {projects_list!r}")
+        for i, pr in enumerate(projects_list):
+            if not isinstance(pr, dict):
+                raise ValueError(f"project {i + 1} is not a mapping")
+            if "place_ids" in pr and not isinstance(pr["place_ids"], list):
+                raise ValueError(
+                    f"project {i + 1} place_ids must be a list, not {pr['place_ids']!r}")
+            if "known_to" in pr and not isinstance(pr["known_to"], list):
+                raise ValueError(
+                    f"project {i + 1} known_to must be a list, not {pr['known_to']!r}")
+            comp = pr.get("completion")
+            if isinstance(comp, dict) and "effects" in comp \
+                    and not isinstance(comp["effects"], list):
+                raise ValueError(
+                    f"project {i + 1} completion.effects must be a list, not "
+                    f"{comp['effects']!r}")
 
 
 def read_shape_errors(state):
@@ -503,9 +617,9 @@ def read_shape_errors(state):
     meta = state.get("meta")
     clock = meta.get("clock") if isinstance(meta, dict) else None
     week = clock.get("week") if isinstance(clock, dict) else None
-    if not isinstance(week, int) or isinstance(week, bool):
-        errs.append(f"meta.clock.week is {week!r}, not an integer — every "
-                    "read and applied record dates from the clock; set "
+    if not isinstance(week, int) or isinstance(week, bool) or week < 0:
+        errs.append(f"meta.clock.week is {week!r}, not a non-negative integer "
+                    "— every read and applied record dates from the clock; set "
                     "meta: {clock: {week: N}} in the state file")
     factions = state.get("factions")
     if factions is not None:
@@ -520,13 +634,15 @@ def read_shape_errors(state):
                         f"factions entry {i + 1} carries no usable id "
                         f"({f!r}) — every faction needs at least a "
                         "non-empty id")
-    applied = meta.get("applied_effects") if isinstance(meta, dict) else None
-    if applied is not None and not isinstance(applied, list):
+    if isinstance(meta, dict) and "applied_effects" in meta \
+            and not isinstance(meta["applied_effects"], list):
         errs.append(
             f"meta.applied_effects must be a list of applied effect ids, "
-            f"not {applied!r} — read as a scalar it becomes its characters "
-            "in the dedup set and silently skips effects; make it a list "
-            "or delete the key")
+            f"not {meta['applied_effects']!r} — read as a scalar it becomes "
+            "its characters in the dedup set and silently skips effects; "
+            "make it a list or delete the key")
+    if "events" in state and not isinstance(state["events"], list):
+        errs.append(f"events must be a list, not {state['events']!r}")
     return errs
 
 
@@ -539,7 +655,7 @@ def sweep_tmp_litter(home=None):
     their parent's claim, and the studio's copy_state_in sweeps before
     each run). Best-effort: a file that will not delete waits for the next
     boot instead of failing the run. Returns the names swept."""
-    root = pathlib.Path(home) if home is not None else ENGINE_HOME
+    root = pathlib.Path(home) if home is not None else engine_home()
     swept = []
     for p in root.glob("state.yaml.*.tmp"):
         try:
@@ -550,30 +666,37 @@ def sweep_tmp_litter(home=None):
     return swept
 
 
-def save_state(state, path=None):
-    path = pathlib.Path(path or STATE_FILE)
-    # per-writer UNIQUE tmp (mkstemp): two writers sharing one fixed tmp
-    # name could land a half-written file — one writer's os.replace
-    # consuming the other's tmp mid-write (ticket 26). Same atomic
-    # replace contract as before, impossible to collide.
+def write_text_atomic(path, text: str) -> pathlib.Path:
+    """Atomic temp-file + fsync + os.replace with Windows PermissionError
+    retry backoff (for state.yaml, replay trails, chronicles, pending files)."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".",
                                     suffix=".tmp")
     tmp = pathlib.Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            yaml.safe_dump(state, f, sort_keys=False, allow_unicode=True,
-                           width=100)
-        # Windows raises PermissionError for an instant while a concurrent
-        # reader holds the destination; retry rather than lose the week to a
-        # sharing violation.
-        for attempt in range(3):
+            f.write(text)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        for attempt in range(5):
             try:
                 os.replace(tmp, path)
-                return
+                return path
             except PermissionError:
-                if attempt == 2:
+                if attempt == 4:
                     raise
                 time.sleep(0.05 * (attempt + 1))
     finally:
-        tmp.unlink(missing_ok=True)  # no litter on any exit (a successful
-        # replace already consumed the tmp; missing_ok makes that a no-op)
+        tmp.unlink(missing_ok=True)
+    return path
+
+
+def save_state(state, path=None):
+    path = pathlib.Path(path or state_file())
+    text = yaml.safe_dump(state, sort_keys=False, allow_unicode=True,
+                          width=100)
+    write_text_atomic(path, text)

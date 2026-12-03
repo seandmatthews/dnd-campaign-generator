@@ -103,20 +103,23 @@ _JOINERS = {"of", "the", "de"}
 def _known_name_tokens(state):
     """Tokens that name something real or generic: every faction's name and
     id, every place and district (multi-place campaigns get the whole set),
-    and generic city-book words (state.yaml's `generic_words` or the
-    built-in fallback)."""
-    raw = state.get("generic_words")
-    if isinstance(raw, str):
-        # a scalar ('council harbor') is its WORDS — set() on the string
-        # would be its letters, quietly replacing the filter with noise.
-        # validate_state refuses the shape for --live; this check runs on
-        # states the gate never saw, so degrade here too
+    and generic city-book words (state.yaml's `generic_words` when present,
+    including an explicit empty list `[]`, or the built-in fallback)."""
+    raw = state.get("generic_words") if "generic_words" in state else None
+    if raw is None:
+        raw = _DEFAULT_GENERIC
+    elif isinstance(raw, str):
         raw = raw.split()
-    toks = set(raw or _DEFAULT_GENERIC)
-    toks |= store.place_words(state)
+    toks = set()
+    for w in raw:
+        toks |= _content(str(w))
+    for w in store.place_words(state):
+        toks |= _content(str(w))
     for f in state.get("factions", []):
-        toks |= _content(f.get("name", ""))
-        for part in str(f.get("id", "")).split("_"):
+        if not isinstance(f, dict):
+            continue
+        toks |= _content(str(f.get("name") or ""))
+        for part in str(f.get("id") or "").split("_"):
             toks |= _content(part)
     return toks
 
