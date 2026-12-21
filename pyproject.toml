@@ -25,6 +25,12 @@ dependencies = [
 dev = [
     "pytest>=8",
     "httpx>=0.28",
+    # Pinned exactly, not a range: lint findings can differ across ruff
+    # versions and CI enforces this one, so `uv sync` must give a
+    # maintainer the same linter CI has (ticket 92 — before this, ruff
+    # was installed nowhere locally and four findings sat on main for
+    # eight weeks).
+    "ruff==0.16.9",
 ]
 
 [tool.ruff.lint]

@@ -168,7 +168,7 @@ def test_ci_actions_are_sha_pinned():
         encoding="utf-8")
     uses = [ln.strip() for ln in text.splitlines()
             if ln.strip().startswith(("uses:", "- uses:"))]
-    assert len(uses) == 3  # checkout, setup-python, setup-node
+    assert len(uses) == 4  # checkout, setup-python, setup-node, setup-uv
     for ln in uses:
         ref = ln.split("@", 1)[1].split()[0]  # up to the trailing comment
         assert re.fullmatch(r"[0-9a-f]{40}", ref), ln

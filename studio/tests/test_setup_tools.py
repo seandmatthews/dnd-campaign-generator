@@ -13,7 +13,9 @@ without them and the fakes stand in.
 """
 
 import importlib.util
+import inspect
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -25,6 +27,42 @@ _spec = importlib.util.spec_from_file_location(
     "setup_tools", PARENT / "setup-tools.py")
 setup_tools = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(setup_tools)
+
+
+def _skip_without_node():
+    """SKIP with a note when node is absent — the same contract
+    run-tests.py applies to its JS suites ("node not found on PATH").
+    The tests that drive setup_tools.main() used to FAIL instead:
+    main()'s prerequisite check prints the missing tool and returns 1,
+    and every assertion past it died (ticket 92)."""
+    if shutil.which("node") is None:
+        pytest.skip("node not found on PATH")
+
+
+@pytest.fixture
+def node_on_path():
+    """Request this in any test that drives main() — it skips with a note
+    when node is absent instead of failing at the prerequisite check."""
+    _skip_without_node()
+
+
+def test_main_driving_tests_skip_without_node(monkeypatch):
+    """The pin for the guard: with node absent (shutil.which → None) it
+    raises skip with a note, and every test in this module that drives
+    the real main() requests the fixture — nine of them used to FAIL at
+    the prerequisite check where run-tests.py's JS suites SKIP."""
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    with pytest.raises(pytest.skip.Exception):
+        _skip_without_node()
+    drives_main = "setup_tools" + ".main"  # piecemeal, or this scan's own
+    # source would match itself
+    drivers = [
+        name for name, obj in sorted(globals().items())
+        if name.startswith("test_") and drives_main in inspect.getsource(obj)
+    ]
+    assert len(drivers) == 9, drivers
+    assert all("node_on_path" in inspect.signature(
+        globals()[name]).parameters for name in drivers)
 
 
 def _fake_tools(root):
@@ -74,7 +112,8 @@ def test_pnpm_drift_lists_the_artifacts(tmp_path):
         setup_tools.PNPM_ARTIFACTS)
 
 
-def test_check_passes_on_npm_shaped_trees(tmp_path, monkeypatch, capsys):
+def test_check_passes_on_npm_shaped_trees(tmp_path, monkeypatch, capsys,
+                                          node_on_path):
     tools = _fake_tools(tmp_path)
     monkeypatch.setattr(setup_tools, "TOOLS", tools)
     assert setup_tools.main(["--check"]) == 0
@@ -82,7 +121,8 @@ def test_check_passes_on_npm_shaped_trees(tmp_path, monkeypatch, capsys):
     assert "[done]" in out and "pnpm" not in out
 
 
-def test_check_fails_on_a_pnpm_shaped_tree(tmp_path, monkeypatch, capsys):
+def test_check_fails_on_a_pnpm_shaped_tree(tmp_path, monkeypatch, capsys,
+                                           node_on_path):
     tools = _fake_tools(tmp_path)
     _make_pnpm_shaped(tools / "settlemaker")  # markers all present, still bad
     monkeypatch.setattr(setup_tools, "TOOLS", tools)
@@ -93,7 +133,8 @@ def test_check_fails_on_a_pnpm_shaped_tree(tmp_path, monkeypatch, capsys):
     assert "Fantasy-Map-Generator" not in out.split("[pnpm]")[1]
 
 
-def test_setup_mode_removes_a_pnpm_install(tmp_path, monkeypatch):
+def test_setup_mode_removes_a_pnpm_install(tmp_path, monkeypatch,
+                                           node_on_path):
     """Non-check mode repairs instead of refusing: the pnpm install is
     deleted first, then the normal setup path reinstalls with npm. The
     reinstall itself is monkeypatched away here — the removal is the
@@ -119,7 +160,8 @@ def test_setup_mode_removes_a_pnpm_install(tmp_path, monkeypatch):
 
 # --------------------------------------------- ticket 60: pin verification
 
-def test_check_catches_a_stale_patch(tmp_path, monkeypatch, capsys):
+def test_check_catches_a_stale_patch(tmp_path, monkeypatch, capsys,
+                                     node_on_path):
     """Ticket 60 AC: --check must fail when the installed headless runner
     no longer matches the tracked vendor-patches copy (hash mismatch).
     Before ticket 60 the runner was copied only on a fresh clone — once
@@ -139,7 +181,8 @@ def test_check_catches_a_stale_patch(tmp_path, monkeypatch, capsys):
     assert "[done]     settlemaker" in out
 
 
-def test_check_catches_tag_drift(tmp_path, monkeypatch, capsys):
+def test_check_catches_tag_drift(tmp_path, monkeypatch, capsys,
+                                 node_on_path):
     """The other ticket-60 finding: every marker green and the checkout
     still not at the pinned tag (a git pull under tools/). The fake tree
     has no real git repo, so the resolver falls back to package.json —
@@ -153,7 +196,8 @@ def test_check_catches_tag_drift(tmp_path, monkeypatch, capsys):
     assert "[stale]" in out and "9.9.9" in out and "1.153.1" in out
 
 
-def test_setup_mode_re_copies_a_stale_runner(tmp_path, monkeypatch, capsys):
+def test_setup_mode_re_copies_a_stale_runner(tmp_path, monkeypatch, capsys,
+                                             node_on_path):
     """The repair half: plain setup mode re-copies the tracked runner into
     an existing tree (offline-safe — it is our own file), so a vendor
     patch fix reaches machines that already ran setup once, not only
@@ -230,7 +274,7 @@ def test_checkout_commit_reads_the_head_file_when_git_cannot(tmp_path):
 
 
 def test_check_catches_a_moved_tag_even_when_describe_agrees(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, node_on_path):
     """The ticket-67 finding: every marker green, `git describe --tags`
     reporting exactly the pinned TAG name — and HEAD still not the pinned
     commit (the checkout was cloned after the tag moved server-side).
@@ -252,7 +296,7 @@ def test_check_catches_a_moved_tag_even_when_describe_agrees(
 
 
 def test_check_passes_when_head_is_the_pinned_commit(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, node_on_path):
     """The SHA decides: a tree whose version fallback would scream
     (package.json says 9.9.9) is fresh when HEAD equals FMG_REV."""
     tools = _fake_tools(tmp_path)
@@ -294,7 +338,8 @@ def test_fresh_clone_refuses_a_moved_tag(tmp_path, monkeypatch, capsys):
     assert not target.exists()
 
 
-def test_pinned_commit_verified_on_existing_clone(tmp_path, monkeypatch, capsys):
+def test_pinned_commit_verified_on_existing_clone(tmp_path, monkeypatch,
+                                                  capsys, node_on_path):
     """Ticket 75 AC3: fmg_apply() and settle_apply() re-verify pinned commits
     even when .git already exists, --check catches SETTLE_REV and SHARP_PIN
     drift, normal mode refuses drifted checkouts with exit 1, and

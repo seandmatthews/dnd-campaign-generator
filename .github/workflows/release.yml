@@ -32,16 +32,24 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install test + lint dependencies (pinned)
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r studio/requirements.txt httpx==0.28.1 pytest==9.1.1 ruff==0.16.9
+      # The same setup-uv pin as ci.yml (ticket 67's rule: bump the comment
+      # and the SHA together). python-version sets UV_PYTHON, so the venv
+      # is this job's pinned 3.11 interpreter, not a uv guess.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.11"
+
+      - name: Check the lock against pyproject.toml
+        run: uv lock --check
+
+      - name: Install dependencies (from the lock)
+        run: uv sync --locked
 
       - name: Lint
-        run: ruff check agentic-simulator/src agentic-simulator/tests studio dnd-mapping/src verification/check.py release/build_release.py setup-tools.py run-tests.py
+        run: uv run --locked ruff check agentic-simulator/src agentic-simulator/tests studio dnd-mapping/src verification/check.py release/build_release.py setup-tools.py run-tests.py
 
       - name: Fast tier
-        run: python run-tests.py
+        run: uv run --locked python run-tests.py
 
   app-payload:
     needs: verify

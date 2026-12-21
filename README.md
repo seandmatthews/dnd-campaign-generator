@@ -1,4 +1,4 @@
-# D&D tooling
+# D&D tooling [![CI](https://github.com/seandmatthews/dnd-campaign-generator/actions/workflows/ci.yml/badge.svg)](https://github.com/seandmatthews/dnd-campaign-generator/actions/workflows/ci.yml)
 
 Three engines and one app under one parent. Every project is runnable and
 tested on its own; the studio is the only one that invokes the others.
@@ -41,9 +41,10 @@ the kind of table the tool prepares for, nothing more.
   readiness only.
   Read-only use (browsing lore, chronicles, the review queue) works
   without it.
-- **Run every test:** `python run-tests.py` (fast tier, seconds) or
-  `python run-tests.py --all` (adds the real-engine integration tier).
-  CI runs the fast tier on push (`.github/workflows/ci.yml`).
+- **Run every test:** `python run-tests.py` (fast tier, about
+  10 minutes) or `python run-tests.py --all` (adds the real-engine
+  integration tier). CI runs the fast tier on push
+  (`.github/workflows/ci.yml`).
 - **The design doc:** [`docs/design/campaign-studio-design.md`](docs/design/campaign-studio-design.md)
   — the spine (campaign = a directory of files), the cross-tab contracts,
   and the guardrails (CLI equivalence, fed-or-refused, nothing lands
