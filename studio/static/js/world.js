@@ -502,8 +502,10 @@
           '<form class="inline-form">' +
             '<label class="field"><span class="field-label">Culture</span>' +
               '<input type="text" class="input culture-input" placeholder="e.g. Shadian"></label>' +
+            // max mirrors the server's NAME_COUNT_MAX (routers/lore.py) so a
+            // legal-looking count cannot 422 at submit
             '<label class="field field-narrow"><span class="field-label">Count</span>' +
-              '<input type="number" class="input count-input" min="1" max="50" step="1" value="8"></label>' +
+              '<input type="number" class="input count-input" min="1" max="30" step="1" value="8"></label>' +
             '<button type="submit" class="btn btn-primary">Suggest names</button>' +
           '</form>' +
           '<div class="form-error"></div>' +
@@ -538,7 +540,9 @@
       const culture = cultureIn.value.trim();
       if (!culture || btn.disabled) return;
       const camp = S.state.campaign;
-      const count = Math.max(1, Math.min(50, Math.floor(Number(countIn.value) || 8)));
+      // 1..30 = the server's NAME_COUNT_MAX (routers/lore.py); a count the
+      // server would refuse must never leave the form
+      const count = Math.max(1, Math.min(30, Math.floor(Number(countIn.value) || 8)));
       btn.disabled = true;
       const ok = await S.confirmRun(
         'Suggest names with the LLM? This spends a few API credits.'
