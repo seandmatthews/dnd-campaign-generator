@@ -73,7 +73,8 @@ import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import resolve
 import store as _store
-from store import STATE_FILE, HomeLockBusy, standalone_home_lock
+from store import configure_stdio, standalone_home_lock
+from store import STATE_FILE, HomeLockBusy
 from store import load_state as _store_load
 from store import save_state as _store_save
 
@@ -977,6 +978,7 @@ def report(state):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    configure_stdio()
     parser = argparse.ArgumentParser(
         prog="projects.py",
         description="Faction projects: report, validate, preview, or apply "

@@ -34,7 +34,8 @@ import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 from llm import BudgetExceeded, _extract_yaml, begin_run, complete, env_limit
-from store import faction_map, load_state, places_of, split_argv, validate_state
+from store import (configure_stdio, faction_map, load_state, places_of,
+                   split_argv, validate_state)
 
 LEDGER_WINDOW = 40      # most recent events the model sees
 RUMOR_WINDOW = 20       # in-circulation claims the model sees
@@ -181,6 +182,7 @@ def propose_updates(state, ask):
 
 
 def main(argv):
+    configure_stdio()
     values, rest = split_argv(argv, "--state", "--out")
     state_path = values.get("--state")
     out_path = values.get("--out")

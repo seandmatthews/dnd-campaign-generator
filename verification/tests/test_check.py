@@ -408,6 +408,31 @@ ok("adverb-fog ignores frontmatter and code fences",
 ok("_locate_line never reports last line on missing substring",
    check._locate_line(fm_code_doc, "does not exist anywhere") == 1)
 
+# --- Ticket 95: prompts instruct only keys the parser keeps first-class ----
+# specificity.md used to ask the model for a "rewrite" key that _decorate
+# folds away into note (ticket 88 kept the fold for older outputs; the
+# prompt never caught up). Every key a prompt's JSON example instructs must
+# be one the parser consumes as a first-class field: {rule, quote, note,
+# severity} for the array prompts (the _decorate model shape). The
+# discriminator prompt is exempt here — its example is pseudo-JSON
+# ("confidence": 0.0-1.0) and its keys are consumed by discriminate(), a
+# different path. The rewrite->note fold itself stays and is pinned above.
+for pf in sorted(check.PROMPTS_DIR.glob("*.md")):
+    if pf.stem == "discriminator":
+        continue
+    example, found = check._extract_json(pf.read_text(encoding="utf-8"))
+    ok(f"{pf.stem}: example instructs only first-class _decorate keys",
+       found and isinstance(example, list) and example
+       and all(isinstance(item, dict)
+               and set(item) <= {"rule", "quote", "note", "severity"}
+               for item in example), str(example))
+    decorated = check._decorate(example[0], pf, "quote text", None)
+    ok(f"{pf.stem}: example decorates to a strict-schema finding",
+       check.validate(decorated)[0], str(decorated))
+ok("specificity.md no longer instructs the folded-away rewrite key",
+   '"rewrite"' not in (check.PROMPTS_DIR / "specificity.md")
+   .read_text(encoding="utf-8"))
+
 if FAILED:
     print(f"{len(FAILED)} test(s) failed: {FAILED}")
     sys.exit(1)
