@@ -24,6 +24,9 @@ Cheapest layer first; each sees only what survives the last.
    becomes one line here), and the "not just X but Y" construction.
    Install vale (`winget install Vale.Vale` or from
    <https://vale.sh>); without it the ladder reports the skip and moves on.
+   With vale on PATH, `python tests/test_check.py` also runs the real binary
+   against the shipped styles - the mocked tests cannot tell that a style
+   file fails to load.
 3. **Adversarial** (`prompts/`, manual or `--llm`): four attackers, each
    with a narrow mandate and a JSON findings contract —
    - `canon-audit.md` — every claim not derivable from the world state

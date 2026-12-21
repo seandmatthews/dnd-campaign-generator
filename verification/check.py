@@ -274,8 +274,23 @@ def vale_findings(paths):
         return ([{"file": str(p), "line": 1, "rule": "vale/skipped", "level": "suggestion",
                   "quote": "", "note": "vale not installed — taste layer not run"}
                  for p in paths][:1], False)
+    # A page that is not valid UTF-8 makes the real binary panic (vale
+    # 3.32.0: "index out of range" in lint.maskAt) and blanks the JSON for
+    # the whole batch — one cp1252-resaved page silenced the taste layer
+    # for every page beside it. The ladder already files prose/encoding
+    # for that page; here it is simply left out of the run. A path that
+    # cannot be opened at all is passed through: that is vale's own error
+    # to report, loudly, as before.
+    def _decodable(p):
+        try:
+            return read_text(p) is not None
+        except OSError:
+            return True
+    decodable = [p for p in paths if _decodable(p)]
+    if not decodable:
+        return [], True
     cmd = [binary, "--config", str(ROOT / ".vale.ini"), "--output", "JSON",
-           *[str(p.resolve()) for p in paths]]
+           *[str(p.resolve()) for p in decodable]]
     proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
                           encoding="utf-8", errors="replace")
     findings = []

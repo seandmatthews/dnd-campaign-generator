@@ -182,6 +182,69 @@ reg_yml = (check.ROOT / "styles" / "Tabletop" / "Regression.yml").read_text(enco
 ok("Regression.yml uses tokens: instead of words:",
    "\ntokens:" in reg_yml and "\nwords:" not in reg_yml)
 
+# --- the styles must load in a REAL vale -----------------------------------
+# Real vale (3.x) rejects an `occurrence` style that carries `count:` — E201
+# "has invalid keys: 'count'", exit 2, no JSON — so the whole taste layer
+# died before checking a word. Found 2026-12-20 by running vale 3.32.0
+# against the shipped styles; every test above fakes the binary's output
+# and could not see it.
+import shutil as _sh
+_styles = check.ROOT / "styles" / "Tabletop"
+occurrence_with_count = [
+    p.name for p in sorted(_styles.glob("*.yml"))
+    if "extends: occurrence" in p.read_text(encoding="utf-8")
+    and any(ln.strip().startswith("count:") for ln in p.read_text(encoding="utf-8").splitlines())]
+ok("no occurrence style carries the key real vale rejects",
+   not occurrence_with_count, str(occurrence_with_count))
+
+# With the real binary on PATH the taste layer runs for real: the shipped
+# styles load (no vale/error), a banned phrase comes back as a
+# Tabletop.Regression error on its own line, and a cap fires. Skipped with
+# a note when vale is not installed (CI has none).
+if _sh.which("vale"):
+    with _tmp.TemporaryDirectory() as _live_dir:
+        _live = pathlib.Path(_live_dir) / "prose.md"
+        _live.write_text(
+            "An ancient evil stirs; nobody speaks; a hush falls; the wardens look away.\n\n"
+            "The bridge is out and the ferryman wants paying.\n", encoding="utf-8")
+        live, live_ran = check.vale_findings([_live])
+    ok("real vale: the shipped styles load (no vale/error)",
+       live_ran and not any(x["rule"] == "vale/error" for x in live), str(live)[:300])
+    ok("real vale: a banned phrase is a Regression error on its line",
+       any(x["rule"] == "vale/Tabletop.Regression" and x["level"] == "error" and x["line"] == 1
+           for x in live), str(live))
+    ok("real vale: the semicolon cap fires",
+       any(x["rule"] == "vale/Tabletop.Semicolons" for x in live), str(live))
+    print(f"  (real vale: {len(live)} alert(s), via {_sh.which('vale')})")
+else:
+    print("  real vale: SKIP (vale not on PATH - install it to run the taste layer's live check)")
+
+# --- one cp1252-resaved page must not blank the taste layer ---------------
+with _tmp.TemporaryDirectory() as _mix_dir:
+    _mix = pathlib.Path(_mix_dir)
+    (_mix / "resaved.md").write_bytes(
+        "The doge\u2019s ledger \u2014 cp1252 bytes.".encode("cp1252"))
+    (_mix / "good.md").write_text("An ancient evil stirs.\n", encoding="utf-8")
+    _argv = {}
+    def _capture_run(*a, **k):
+        _argv.clear()
+        _argv.update(args=a, kwargs=k)
+        return _sp.CompletedProcess(a[0], 0, "{}", "")
+    check.shutil.which, check.subprocess.run = lambda name: "/fake/vale", _capture_run
+    try:
+        check.vale_findings([_mix / "resaved.md", _mix / "good.md"])
+    finally:
+        check.shutil.which, check.subprocess.run = saved_which, saved_run
+    _cmdline = _argv["args"][0]
+    _passed = [pathlib.Path(x).name for x in _cmdline[_cmdline.index("JSON") + 1:]]
+    ok("a page that is not UTF-8 is left out of the vale run",
+       _passed == ["good.md"], str(_passed))
+    if _sh.which("vale"):
+        mixed, _ = check.vale_findings([_mix / "resaved.md", _mix / "good.md"])
+        ok("real vale: a cp1252 page beside a good one no longer blanks the batch",
+           not any(x["rule"] == "vale/error" for x in mixed)
+           and any(x["rule"] == "vale/Tabletop.Regression" for x in mixed), str(mixed))
+
 # --- statblock fences (ticket 49) -----------------------------------------
 fenced = ("The ferryman watches the quay.\n\n"
           "```statblock\nhearts: 4\neffort: d6\nac: 12\n```\n")
