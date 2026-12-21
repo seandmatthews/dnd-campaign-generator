@@ -58,37 +58,44 @@ def test_the_explicitness_contract():
     assert "Nothing was changed" in text, "every refusal says so"
     assert "UPDATE_API_BASE" in text, "the test seam exists"
     assert "certutil -hashfile" in text and "SHA256" in text
-    assert "Expand-Archive" in text
     assert "app-release:" in text, "the stamp block is what it parses"
-    # the live e2e findings, pinned: Expand-Archive gets ONE bounded
-    # retry (AV races fresh downloads), and a backup that survives the
-    # cleanup retry is DISCLOSED, never silently claimed gone
-    assert text.count("Expand-Archive -LiteralPath") == 2, \
+    # the live e2e findings, pinned: the unpack gets ONE bounded retry
+    # (AV races fresh downloads; since ticket 89 that is :unpack_payload,
+    # not Expand-Archive), and a backup that survives the cleanup retry is
+    # DISCLOSED, never silently claimed gone
+    assert text.count("call :unpack_payload") == 2, \
         "the unpack retry must be exactly one bounded second try"
     assert "could not be removed just now" in text, \
         "a surviving backup must be disclosed in the success output"
 
 
 def test_an_unverified_or_empty_unpack_never_reaches_the_mirror():
-    """Ticket 89. Expand-Archive only WRITES an error for an entry it
-    refuses, skips it, and exits 0 - and update.cmd took that 0 as a
-    complete unpack. On CI's Windows runners it refused every entry (the
-    destination was spelled as an 8.3 short path), robocopy /MIR mirrored
-    the empty unpack over the install, and the updater printed "Updated".
-    Pinned: every refusal fails the step, both paths are handed over in
-    long form, and the unpack is verified against the release BEFORE the
-    mirror."""
+    """Ticket 89. The unpack used to be Expand-Archive, and a failed
+    cmdlet does not fail `powershell -Command`: on CI's windows-latest
+    runners it threw "Cannot find an overload for ExtractToDirectory",
+    exited 0, and update.cmd took that 0 as a complete unpack. robocopy
+    /MIR mirrored the empty unpack over the install and the updater
+    printed "Updated". Pinned: the extraction is not Expand-Archive, it
+    runs under Stop, refuses unsafe entry names and anything outside the
+    unpack folder, and the unpack is verified against the release BEFORE
+    the mirror."""
     text = UPDATE_CMD.read_text(encoding="utf-8")
-    unpack_calls = [ln for ln in text.splitlines()
-                    if "Expand-Archive -LiteralPath" in ln]
-    assert len(unpack_calls) == 2, "the unpack retry must stay exactly one"
-    for call in unpack_calls:
-        assert "$ErrorActionPreference='Stop'" in call, \
-            "a refused entry must fail the step, never be skipped"
-        assert "(Get-Item -LiteralPath $env:CS_ZIP).FullName" in call, \
-            "the archive goes over in long form"
-        assert "(Get-Item -LiteralPath $env:CS_UNPACK).FullName" in call, \
-            "the destination goes over in long form"
+    assert "Expand-Archive -" not in text, \
+        "a failed Expand-Archive leaves powershell -Command exiting 0"
+    assert text.count("call :unpack_payload") == 2, \
+        "the unpack retry must stay exactly one"
+    unpack = text[text.index("\n:unpack_payload"):]
+    assert "$ErrorActionPreference='Stop'" in unpack
+    for needle in (
+            "[System.IO.Compression.ZipFile]::OpenRead($env:CS_ZIP)",
+            "the payload archive is empty",
+            "$name.Contains(':')",  # device-name suffix, alternate data stream
+            "$name.StartsWith($bs+$bs+'.')",  # the \\.\ device-path prefix
+            "$name.StartsWith($bs+$bs+'?')",  # the \\?\ device-path prefix
+            "CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]",  # reserved device names
+            "$target.StartsWith($root,[System.StringComparison]::OrdinalIgnoreCase)",
+    ):
+        assert needle in unpack, needle + " is missing from the unpack"
     # the verification reads the unpack's own stamp and gates the mirror
     mirror = text.index('robocopy "%UNPACK%" "%DEST%" /MIR')
     verify = text.index('/C:"app-release:" "%UNPACK%\\VERSION"')
@@ -488,20 +495,37 @@ def test_payload_without_version_never_reaches_the_mirror(
     _assert_install_untouched(install)
 
 
-def test_a_refused_archive_entry_stops_the_update(tmp_path, release_server):
-    """Expand-Archive answers an entry it refuses (here: a ':' in the name,
-    its device-path rule) with a written error and moves on - exiting 0.
-    The update must stop at the first refusal: nothing is mirrored, not
-    even the entries that would have extracted."""
+def test_an_empty_archive_never_reaches_the_mirror(tmp_path, release_server):
+    """The shape CI produced on every Windows leg for two weeks: an unpack
+    with nothing in it. An archive with no entries is refused like a
+    failed extraction - the mirror never runs from it."""
     install = tmp_path / "installed"
     make_install(install, "v0.1.0")
-    _serve(release_server, _zip_of([
-        ("VERSION", version_block(NEW_STAMP, "v0.1.1")),
-        ("studio/server.py", "new app code\n"),
-        ("C:/evil.txt", "an entry the extractor must refuse\n"),
-    ]))
+    _serve(release_server, _zip_of([]))
     r = run_update(install, release_server)
     assert r.returncode == 1, r.stdout + r.stderr
     assert "Updated to" not in r.stdout, r.stdout
     assert "Nothing was changed" in r.stdout, r.stdout
     _assert_install_untouched(install)
+
+
+def test_a_refused_archive_entry_stops_the_update(tmp_path, release_server):
+    """An entry the extractor must refuse stops the update at the first
+    one: nothing is mirrored, not even the entries that would have
+    extracted. Before ticket 89 the extractor only wrote an error for such
+    an entry and moved on, and powershell -Command exited 0. One payload
+    per refusal rule: a device-name suffix, a hop out of the unpack
+    folder, a reserved device name."""
+    install = tmp_path / "installed"
+    make_install(install, "v0.1.0")
+    for bad in ("C:/evil.txt", "../../evil.txt", "NUL.txt"):
+        _serve(release_server, _zip_of([
+            ("VERSION", version_block(NEW_STAMP, "v0.1.1")),
+            ("studio/server.py", "new app code\n"),
+            (bad, "an entry the extractor must refuse\n"),
+        ]))
+        r = run_update(install, release_server)
+        assert r.returncode == 1, bad + "\n" + r.stdout + r.stderr
+        assert "Updated to" not in r.stdout, bad + "\n" + r.stdout
+        assert "Nothing was changed" in r.stdout, bad + "\n" + r.stdout
+        _assert_install_untouched(install)

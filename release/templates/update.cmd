@@ -237,29 +237,25 @@ if exist "%UNPACK%" (
   echo   Could not clear temporary unpack folder. Nothing was changed.
   goto :fail
 )
-rem Expand-Archive can lose a race with antivirus scanning the fresh
-rem download (seen live: fails right after heavy disk activity, passes
-rem on the identical retry). One bounded retry, five seconds apart.
-rem
-rem Two things Expand-Archive does not do for us (ticket 89) - together
-rem they once mirrored an EMPTY unpack over an install and said "Updated":
-rem   - an entry it refuses, it only writes an error about and SKIPS, then
-rem     exits 0. $ErrorActionPreference='Stop' makes every refusal a failed
-rem     attempt, so only the retry decides.
-rem   - its containment check compares the destination as TEXT, and a TEMP
-rem     spelled as an 8.3 short name (C:\Users\RUNNER~1\...) got EVERY entry
-rem     refused. Both paths are handed over in long form instead, resolved
-rem     by Get-Item inside the same call.
-rem Step 7b then verifies the unpack is a complete payload before the mirror.
+rem -- 7a. unpack. Expand-Archive is deliberately NOT used (ticket 89): on
+rem       GitHub's windows-latest runners it throws "Cannot find an overload
+rem       for ExtractToDirectory" - and a failed cmdlet does not fail
+rem       powershell -Command, which exits 0 all the same. That 0 once took
+rem       an EMPTY unpack to the robocopy /MIR below and on to "Updated".
+rem       The payload is extracted with .NET directly instead, under
+rem       ErrorActionPreference Stop, refusing unsafe entry names and
+rem       anything that would land outside the unpack folder
+rem       (:unpack_payload, end of file). Unpacking can lose a race with
+rem       antivirus scanning the fresh download (seen live), so: one bounded
+rem       retry, five seconds apart.
 set "CS_ZIP=%ZIP%"
 set "CS_UNPACK=%UNPACK%"
-set "UNPACK_OK="
-powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $zip=(Get-Item -LiteralPath $env:CS_ZIP).FullName; $null=[System.IO.Directory]::CreateDirectory($env:CS_UNPACK); $dst=(Get-Item -LiteralPath $env:CS_UNPACK).FullName; Expand-Archive -LiteralPath $zip -DestinationPath $dst -Force" && set "UNPACK_OK=1"
+call :unpack_payload
 if defined UNPACK_OK goto :unpacked
 echo   Unpack hiccupped ^(often antivirus holding the fresh download^) - retrying once...
 rem timeout.exe exits at once when stdin is redirected, so it cannot space the retries
 powershell -NoProfile -Command "Start-Sleep -Seconds 5" >nul 2>&1
-powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $zip=(Get-Item -LiteralPath $env:CS_ZIP).FullName; $null=[System.IO.Directory]::CreateDirectory($env:CS_UNPACK); $dst=(Get-Item -LiteralPath $env:CS_UNPACK).FullName; Expand-Archive -LiteralPath $zip -DestinationPath $dst -Force" && set "UNPACK_OK=1"
+call :unpack_payload
 :unpacked
 if not defined UNPACK_OK (
   echo   Could not unpack the payload. Nothing was changed.
@@ -327,3 +323,35 @@ exit /b 0
 :fail
 rmdir /s /q "%WORK%" >nul 2>&1
 exit /b 1
+
+:unpack_payload
+rem Extracts every entry of the CS_ZIP file into the CS_UNPACK folder and
+rem sets UNPACK_OK=1 only when all of them landed. Each caret-continued line
+rem below is one argument; PowerShell joins them into a single command, so
+rem no line may hold a double quote. Any failure is a throw: under Stop that
+rem exits 1, and the && keeps UNPACK_OK unset.
+set "UNPACK_OK="
+powershell -NoProfile -Command ^
+  "$ErrorActionPreference='Stop';" ^
+  "Add-Type -AssemblyName System.IO.Compression.FileSystem;" ^
+  "$bs=[string][char]92;" ^
+  "$null=[System.IO.Directory]::CreateDirectory($env:CS_UNPACK);" ^
+  "$root=[System.IO.Path]::GetFullPath($env:CS_UNPACK)+$bs;" ^
+  "$z=[System.IO.Compression.ZipFile]::OpenRead($env:CS_ZIP);" ^
+  "try {" ^
+  "  if($z.Entries.Count -eq 0){throw 'the payload archive is empty'};" ^
+  "  foreach($e in $z.Entries){" ^
+  "    $name=$e.FullName.Replace('/',$bs);" ^
+  "    if($name -eq '' -or $name -eq '.') {continue};" ^
+  "    if($name.Contains(':') -or $name.StartsWith($bs+$bs+'.') -or $name.StartsWith($bs+$bs+'?')){throw ('unsafe entry: '+$name)};" ^
+  "    if($name -match '(^|\\)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$'){throw ('unsafe entry: '+$name)};" ^
+  "    $target=[System.IO.Path]::GetFullPath([System.IO.Path]::Combine($root,$name));" ^
+  "    if(-not $target.StartsWith($root,[System.StringComparison]::OrdinalIgnoreCase)){throw ('unsafe entry: '+$name)};" ^
+  "    if($e.FullName.EndsWith('/')){[System.IO.Directory]::CreateDirectory($target) | Out-Null; continue};" ^
+  "    [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target)) | Out-Null;" ^
+  "    $i=$e.Open(); $o=[System.IO.File]::Open($target,[System.IO.FileMode]::Create);" ^
+  "    try {$i.CopyTo($o)} finally {$o.Dispose(); $i.Dispose()};" ^
+  "  }" ^
+  "} finally {$z.Dispose()}" ^
+  && set "UNPACK_OK=1"
+goto :eof
