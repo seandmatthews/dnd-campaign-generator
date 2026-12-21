@@ -687,3 +687,81 @@ def test_queue_canonicalization_release_error_and_gc(
     job_history.record("testvale", "sim-week", float("inf"))
     job_history.record("testvale", "sim-week", -5.0)
     assert job_history.estimate("testvale", "sim-week") is None
+
+
+# -------------------------------------------------------------- ticket 94
+
+def test_job_routes_carry_the_campaign_scope(tmp_spine_root, client):
+    """GET /api/jobs/{id} and POST .../cancel take an optional `campaign`
+    query parameter (ticket 94): a job filed under another campaign answers
+    409 — never 404, which the poll path reads as a restart-wiped registry —
+    a case alias of the job's own campaign passes (records store the
+    canonical name), and omitting the parameter answers as before."""
+    job_id = jobs.submit("scope-kind", lambda log: {"ok": True},
+                         campaign="testvale")
+    free_id = jobs.submit("scope-free", lambda log: None)
+    assert jobs.wait_all(timeout=10.0)
+
+    r = client.get(f"/api/jobs/{job_id}")
+    assert r.status_code == 200 and r.json()["campaign"] == "testvale"
+    r = client.get(f"/api/jobs/{job_id}", params={"campaign": "testvale"})
+    assert r.status_code == 200, r.text
+    r = client.get(f"/api/jobs/{job_id}", params={"campaign": "TestVale"})
+    assert r.status_code == 200, \
+        "a case alias of the job's own campaign passes"
+    r = client.get(f"/api/jobs/{job_id}", params={"campaign": "othervale"})
+    assert r.status_code == 409, r.text
+    assert "belongs to campaign testvale, not othervale" in r.json()["error"]
+    # a job with no campaign at all is nobody's campaign's job
+    r = client.get(f"/api/jobs/{free_id}", params={"campaign": "testvale"})
+    assert r.status_code == 409 and "no campaign" in r.json()["error"]
+    # unknown ids stay 404 with or without the scope
+    assert client.get("/api/jobs/deadbeef0000",
+                      params={"campaign": "testvale"}).status_code == 404
+    assert client.post("/api/jobs/deadbeef0000/cancel",
+                       params={"campaign": "testvale"}).status_code == 404
+
+
+def test_cancel_campaign_scope_refuses_before_dequeue(
+        tmp_spine_root, client, monkeypatch):
+    """A cancel naming the WRONG campaign answers 409 before anything is
+    dequeued — the mismatched call never touches the job, which is still
+    queued and still cancellable by its own campaign (ticket 94)."""
+    camp = tmp_spine_root / "testvale"
+    (camp / "world" / "geography.yaml").write_text("nations: []\n",
+                                                   encoding="utf-8")
+    release = threading.Event()
+
+    def blocker(campaign_dir, focus, log=None):
+        release.wait(timeout=10)
+        return {"entries": 0, "findings": []}
+
+    monkeypatch.setattr("routers.lore.loregen.generate_entries", blocker)
+    r1 = client.post("/api/campaign/testvale/lore/entries", json={})
+    assert r1.status_code == 202
+    deadline = time.time() + 5.0
+    while time.time() < deadline:  # the first job holds the campaign lock
+        if jobs.running_jobs(campaign="testvale"):
+            break
+        time.sleep(0.02)
+
+    r2 = client.post("/api/campaign/testvale/lore/entries", json={})
+    assert r2.status_code == 202
+    queued_id = r2.json()["job_id"]
+
+    r = client.post(f"/api/jobs/{queued_id}/cancel",
+                    params={"campaign": "othervale"})
+    assert r.status_code == 409, r.text
+    assert "belongs to campaign testvale, not othervale" in r.json()["error"]
+    assert client.get(f"/api/jobs/{queued_id}").json()["status"] == "queued"
+    r = client.post(f"/api/jobs/{queued_id}/cancel",
+                    params={"campaign": "testvale"})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "cancelled"
+
+    release.set()
+    assert wait_for_job(client, r1.json()["job_id"],
+                        timeout=15.0)["status"] == "done"
+    time.sleep(0.2)
+    assert client.get(f"/api/jobs/{queued_id}").json()["status"] == \
+        "cancelled"

@@ -333,6 +333,15 @@ _BLOCKED_SEGMENTS = {
     ".studio-jobs",
     ".locks",
     ".obsidian",
+    "sessions",
+}
+# ticket 94: files blocked by their path TAIL (the campaign name varies in
+# the URL, so no fixed full path exists) — session notes and the knowledge
+# record carry dm_only/restricted material, and nothing legitimate reads
+# either through this mount (the UI's fileUrl() only ever asks for maps,
+# world/map.svg, and lore/prep pages).
+_BLOCKED_PATHS = {
+    "simulation/knowledge.yaml",
 }
 _ATTACHMENT_EXTS = {".html", ".htm", ".xhtml", ".js", ".mjs", ".cjs"}
 _CAMPAIGN_FILE_CSP = (
@@ -344,8 +353,9 @@ _CAMPAIGN_FILE_CSP = (
 class _NoDotGit(StaticFiles):
     """Sandboxed static mount for /campaign-file (ticket 71):
     - blocks .git (including Windows trailing-dot/space forms like `.git.`),
-      .studio-transactions, .studio-jobs, .locks, .obsidian, and llm.env*
-      at any depth;
+      .studio-transactions, .studio-jobs, .locks, .obsidian, sessions, and
+      llm.env* at any depth, plus simulation/knowledge.yaml by path tail
+      (ticket 94);
     - adds CSP sandbox + nosniff + Cache-Control: no-cache (and forces
       attachment download on HTML/JS) so an imported or authored SVG/HTML
       can never execute same-origin script against the Studio API;
@@ -362,10 +372,13 @@ class _NoDotGit(StaticFiles):
 
     def lookup_path(self, path: str):
         parts = path.replace("\\", "/").split("/")
-        for seg in parts:
-            norm = seg.rstrip(" .").lower()
+        norms = [seg.rstrip(" .").lower() for seg in parts]
+        for norm in norms:
             if norm in _BLOCKED_SEGMENTS or norm.startswith("llm.env"):
                 return "", None
+        rel = "/".join(norms)
+        if any(rel == p or rel.endswith("/" + p) for p in _BLOCKED_PATHS):
+            return "", None
         if self._dynamic_root:
             root = spine.campaigns_root()
             root.mkdir(parents=True, exist_ok=True)

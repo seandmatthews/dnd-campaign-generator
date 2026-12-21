@@ -83,6 +83,7 @@
     if (o.errBox) o.errBox.innerHTML = '';
     if (o.log && o.log.open) o.log.open();
     let lastPosition = null;
+    let jobCamp = null;        // the job's campaign, captured at submit time
     const dropBanner = () => {
       lastPosition = null;
       if (o.errBox) o.errBox.innerHTML = '';
@@ -113,7 +114,7 @@
         // completion looking cancelled (ticket 63). On a refusal the
         // button comes back and the toast says nothing was cancelled; on
         // success the poll's cancelled rejection delivers the quiet note.
-        Studio.cancelJob(job.id).catch((err) => {
+        Studio.cancelJob(job.id, jobCamp).catch((err) => {
           b.disabled = false;
           b.textContent = 'Cancel';
           toast('Cancel refused' +
@@ -127,8 +128,16 @@
     try {
       const resp = await api(o.path, { method: 'POST', body: o.body });
       if (!resp || !resp.job_id) throw { status: 0, error: 'Server returned no job_id' };
+      // The job's own campaign, from the path it was submitted against
+      // (ticket 94): the watch and the banner's cancel pass it back as the
+      // `campaign` scope, so acting on a stale id across a campaign switch
+      // is refused server-side (409) instead of answered — while a switch
+      // mid-watch does NOT false-positive (the captured name follows the
+      // job, not the switcher).
+      const campMatch = /\/api\/campaign\/([^/?]+)/.exec(o.path || '');
+      jobCamp = campMatch ? decodeURIComponent(campMatch[1]) : null;
       const result = await pollJob(resp.job_id,
-        o.log ? (line) => o.log.push(line) : null, o.timeoutMs, onJob);
+        o.log ? (line) => o.log.push(line) : null, o.timeoutMs, onJob, jobCamp);
       dropBanner();
       if (o.doneMsg) {
         toast(typeof o.doneMsg === 'function' ? o.doneMsg(result) : o.doneMsg, 'ok');
@@ -225,13 +234,14 @@
       : hours.toFixed(1)) + ' hours';
   }
 
-  function pollJob(id, onLog, timeoutMs, onJob) {
+  function pollJob(id, onLog, timeoutMs, onJob, campaign) {
     // A wedged job (engine killed, LLM hanging) must not tick forever: after
     // timeoutMs (default 31 min — a floor for callers that do not size
     // their own watch; the week and forecast runs pass a run-kind-sized
     // ceiling derived from the server's contract, ticket 55) polling gives
     // up with a readable error. The job itself keeps running server-side;
-    // reopen this tab after it finishes to see the result.
+    // reopen this tab after it finishes to see the result. campaign, when
+    // given, is sent as the poll's `campaign` scope (ticket 94).
     const giveUpAfter = timeoutMs || (31 * 60 * 1000);
     return new Promise((resolve, reject) => {
       // rotating window — see logtail.js for why anchoring, not indexing
@@ -277,9 +287,15 @@
         try {
           let job;
           try {
-            job = await api('/api/jobs/' + encodeURIComponent(id));
+            job = await api('/api/jobs/' + encodeURIComponent(id) +
+              (campaign ? '?campaign=' + encodeURIComponent(campaign) : ''));
             failures = 0;
           } catch (err) {
+            // a campaign-scope mismatch (409, ticket 94) is final and named
+            // by the server: this watch is acting on another campaign's
+            // job — surface it, never fold it into the retry budget below
+            // or into the restart story
+            if (err && err.status === 409) throw err;
             // a gone job (404/410) is final, and the honest story is worse
             // than "unknown job": job records live in the server's memory,
             // so a mid-watch 404 means a restart wiped the registry — the
@@ -339,8 +355,9 @@
 
   /* ---------- the campaign job queue (ticket 02) ---------- */
 
-  Studio.cancelJob = async function (jobId) {
-    return api('/api/jobs/' + encodeURIComponent(jobId) + '/cancel',
+  Studio.cancelJob = async function (jobId, campaign) {
+    return api('/api/jobs/' + encodeURIComponent(jobId) + '/cancel' +
+      (campaign ? '?campaign=' + encodeURIComponent(campaign) : ''),
       { method: 'POST' });
   };
 
