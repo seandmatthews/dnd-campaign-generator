@@ -240,19 +240,49 @@ if exist "%UNPACK%" (
 rem Expand-Archive can lose a race with antivirus scanning the fresh
 rem download (seen live: fails right after heavy disk activity, passes
 rem on the identical retry). One bounded retry, five seconds apart.
+rem
+rem Two things Expand-Archive does not do for us (ticket 89) - together
+rem they once mirrored an EMPTY unpack over an install and said "Updated":
+rem   - an entry it refuses, it only writes an error about and SKIPS, then
+rem     exits 0. $ErrorActionPreference='Stop' makes every refusal a failed
+rem     attempt, so only the retry decides.
+rem   - its containment check compares the destination as TEXT, and a TEMP
+rem     spelled as an 8.3 short name (C:\Users\RUNNER~1\...) got EVERY entry
+rem     refused. Both paths are handed over in long form instead, resolved
+rem     by Get-Item inside the same call.
+rem Step 7b then verifies the unpack is a complete payload before the mirror.
 set "CS_ZIP=%ZIP%"
 set "CS_UNPACK=%UNPACK%"
 set "UNPACK_OK="
-powershell -NoProfile -Command "Expand-Archive -LiteralPath $env:CS_ZIP -DestinationPath $env:CS_UNPACK -Force" && set "UNPACK_OK=1"
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $zip=(Get-Item -LiteralPath $env:CS_ZIP).FullName; $null=[System.IO.Directory]::CreateDirectory($env:CS_UNPACK); $dst=(Get-Item -LiteralPath $env:CS_UNPACK).FullName; Expand-Archive -LiteralPath $zip -DestinationPath $dst -Force" && set "UNPACK_OK=1"
 if defined UNPACK_OK goto :unpacked
 echo   Unpack hiccupped ^(often antivirus holding the fresh download^) - retrying once...
-timeout /t 5 /nobreak >nul
-powershell -NoProfile -Command "Expand-Archive -LiteralPath $env:CS_ZIP -DestinationPath $env:CS_UNPACK -Force" && set "UNPACK_OK=1"
+rem timeout.exe exits at once when stdin is redirected, so it cannot space the retries
+powershell -NoProfile -Command "Start-Sleep -Seconds 5" >nul 2>&1
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $zip=(Get-Item -LiteralPath $env:CS_ZIP).FullName; $null=[System.IO.Directory]::CreateDirectory($env:CS_UNPACK); $dst=(Get-Item -LiteralPath $env:CS_UNPACK).FullName; Expand-Archive -LiteralPath $zip -DestinationPath $dst -Force" && set "UNPACK_OK=1"
 :unpacked
 if not defined UNPACK_OK (
   echo   Could not unpack the payload. Nothing was changed.
   goto :fail
 )
+
+rem -- 7b. the unpack is a complete payload before anything is mirrored. A
+rem       /MIR from an empty or partial unpack DELETES the install, and the
+rem       updater used to go right on to "Updated" (ticket 89). VERSION must
+rem       carry the release whose hash was just verified, and the app itself
+rem       must be there - the minimum every payload build_release.py stages.
+set "PAYLOAD_RELEASE="
+findstr /B /C:"app-release:" "%UNPACK%\VERSION" > "%WORK%\payload.txt" 2>nul
+for /f "usebackq tokens=2" %%A in ("%WORK%\payload.txt") do set "PAYLOAD_RELEASE=%%A"
+if not defined PAYLOAD_RELEASE goto :bad_payload
+if not "%PAYLOAD_RELEASE%"=="%LATEST%" goto :bad_payload
+if not exist "%UNPACK%\studio\server.py" goto :bad_payload
+goto :payload_ok
+:bad_payload
+echo   The download did not unpack into a complete payload for %LATEST%.
+echo   Nothing was changed - this is worth reporting.
+goto :fail
+:payload_ok
 robocopy "%UNPACK%" "%DEST%" /MIR /XD "%UNPACK%\campaign-data" "%DEST%\campaign-data" "%DEST%\campaigns" "%DEST%\runtime" "%DEST%\dnd-mapping\tools" "%BACKUP%" /XF llm.env install-log.txt /R:5 /W:2 /NFL /NDL /NJH /NJS /NP >nul
 set "RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] update robocopy exit %RC% ^(target %LATEST%^) >> "%DEST%\install-log.txt"
@@ -271,8 +301,9 @@ rem the backup removal can lose a race with antivirus (seen live: rd
 rem fails once, succeeds seconds later) - retry once, then DISCLOSE
 rem rather than claim a clean state that is not there.
 rmdir /s /q "%BACKUP%" >nul 2>&1
+rem the pause cannot be timeout.exe: it exits at once while stdin is redirected
 if exist "%BACKUP%" (
-  timeout /t 5 /nobreak >nul
+  powershell -NoProfile -Command "Start-Sleep -Seconds 5" >nul 2>&1
   rmdir /s /q "%BACKUP%" >nul 2>&1
 )
 if exist "%BACKUP%" (

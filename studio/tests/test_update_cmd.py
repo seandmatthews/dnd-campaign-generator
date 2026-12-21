@@ -69,6 +69,42 @@ def test_the_explicitness_contract():
         "a surviving backup must be disclosed in the success output"
 
 
+def test_an_unverified_or_empty_unpack_never_reaches_the_mirror():
+    """Ticket 89. Expand-Archive only WRITES an error for an entry it
+    refuses, skips it, and exits 0 - and update.cmd took that 0 as a
+    complete unpack. On CI's Windows runners it refused every entry (the
+    destination was spelled as an 8.3 short path), robocopy /MIR mirrored
+    the empty unpack over the install, and the updater printed "Updated".
+    Pinned: every refusal fails the step, both paths are handed over in
+    long form, and the unpack is verified against the release BEFORE the
+    mirror."""
+    text = UPDATE_CMD.read_text(encoding="utf-8")
+    unpack_calls = [ln for ln in text.splitlines()
+                    if "Expand-Archive -LiteralPath" in ln]
+    assert len(unpack_calls) == 2, "the unpack retry must stay exactly one"
+    for call in unpack_calls:
+        assert "$ErrorActionPreference='Stop'" in call, \
+            "a refused entry must fail the step, never be skipped"
+        assert "(Get-Item -LiteralPath $env:CS_ZIP).FullName" in call, \
+            "the archive goes over in long form"
+        assert "(Get-Item -LiteralPath $env:CS_UNPACK).FullName" in call, \
+            "the destination goes over in long form"
+    # the verification reads the unpack's own stamp and gates the mirror
+    mirror = text.index('robocopy "%UNPACK%" "%DEST%" /MIR')
+    verify = text.index('/C:"app-release:" "%UNPACK%\\VERSION"')
+    assert verify < mirror, "the unpack is verified before anything is mirrored"
+    assert 'if not "%PAYLOAD_RELEASE%"=="%LATEST%"' in text[verify:mirror], \
+        "the unpack must carry the release whose hash was just verified"
+    assert '"%UNPACK%\\studio\\server.py"' in text[verify:mirror], \
+        "the app itself must be in the pre-mirror check"
+    # timeout.exe exits at once when stdin is redirected (it is, under the
+    # tests, and for anyone scripting the updater), so "five seconds apart"
+    # was "immediately": the waits must not depend on it
+    assert "timeout /t" not in text
+    assert text.count("Start-Sleep -Seconds 5") == 2, \
+        "both bounded retries keep their five-second spacing"
+
+
 def test_launch_cmd_never_invokes_the_updater():
     text = LAUNCH_CMD.read_text(encoding="utf-8")
     assert "update.cmd" not in text, "updating is the DM's gesture"
@@ -406,3 +442,66 @@ def test_update_cmd_tag_validation_self_copy_and_partial_recovery(
     assert (install / "studio" / "server.py").read_text() == "new app code\n"
     assert (install / ".install-complete").read_text(encoding="utf-8") == \
         version_block(NEW_STAMP, "v0.1.1")
+
+
+# ---------------- ticket 89: an unpack that is not a complete payload ----------------
+
+def _zip_of(entries):
+    """A payload from (name, bytes) pairs, in the shape make_payload uses."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in entries:
+            z.writestr(zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0)), data)
+    return buf.getvalue()
+
+
+def _serve(release_server, payload):
+    release_server["zip_bytes"] = payload
+    release_server["asset_name"] = "CampaignStudio-app-0.1.1.zip"
+    release_server["sha256"] = hashlib.sha256(payload).hexdigest()
+
+
+def _assert_install_untouched(install):
+    """The pre-update tree, byte for byte - the /MIR never ran."""
+    assert (install / "VERSION").read_text(encoding="utf-8") == \
+        version_block(OLD_STAMP, "v0.1.0")
+    assert (install / ".install-complete").read_text() == OLD_STAMP + "\n"
+    assert (install / "studio" / "server.py").read_text() == "old app code\n"
+    assert (install / "studio" / "stray.txt").is_file()
+    assert (install / "llm.env").read_bytes() == \
+        b"LLM_API_KEY=rotated-by-the-friend\r\n"
+
+
+def test_payload_without_version_never_reaches_the_mirror(
+        tmp_path, release_server):
+    """An unpack that carries no VERSION is not a payload. Before ticket 89
+    the updater mirrored it over the install anyway - VERSION and studio/
+    gone - and exited 0 with "Updated to"."""
+    install = tmp_path / "installed"
+    make_install(install, "v0.1.0")
+    _serve(release_server, _zip_of(
+        [("studio/server.py", "new app code\n")]))
+    r = run_update(install, release_server)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "Updated to" not in r.stdout, r.stdout
+    assert "Nothing was changed" in r.stdout, r.stdout
+    _assert_install_untouched(install)
+
+
+def test_a_refused_archive_entry_stops_the_update(tmp_path, release_server):
+    """Expand-Archive answers an entry it refuses (here: a ':' in the name,
+    its device-path rule) with a written error and moves on - exiting 0.
+    The update must stop at the first refusal: nothing is mirrored, not
+    even the entries that would have extracted."""
+    install = tmp_path / "installed"
+    make_install(install, "v0.1.0")
+    _serve(release_server, _zip_of([
+        ("VERSION", version_block(NEW_STAMP, "v0.1.1")),
+        ("studio/server.py", "new app code\n"),
+        ("C:/evil.txt", "an entry the extractor must refuse\n"),
+    ]))
+    r = run_update(install, release_server)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "Updated to" not in r.stdout, r.stdout
+    assert "Nothing was changed" in r.stdout, r.stdout
+    _assert_install_untouched(install)
