@@ -240,6 +240,15 @@ shapes in this document true.
   (mode `fmg-embedded`); JSON dumps yield a schematic political atlas drawn
   from the dump's own polygons (mode `schematic-render`). 422 if the
   campaign has no `world/source.*`. Result `{"svg":url,"mode":str}`.
+- `POST /api/campaign/{name}/world-options`
+  `{"premise":str(≤2000)}` → sync `{"options":{...},"premise":str}` (200):
+  one metered LLM pass suggests worldgen form values; read-only — this
+  fills the form, it generates nothing. Unusable/invalid suggestions are
+  **502**; provider failures **503**. Runs on the dedicated bounded LLM
+  pool, never on the default worker threadpool (ticket 97): when every
+  pool slot is busy (another name/world-options pass in flight) it
+  answers **503** `{"error": "every LLM request slot is busy — ..."}`
+  immediately instead of queueing the request silently.
 
 ### Lore (B reads → F, M2; vault stages 1–3)
 - `GET /api/campaign/{name}/lore` → `{"timeline":[entries],
@@ -313,7 +322,13 @@ shapes in this document true.
   Result `{"pending":str,"entries":n,"findings":[…]}`.
 - `POST /api/campaign/{name}/lore/name` `{"culture":str,"count":int,"hint"?:str}`
   → sync `{"names":[str]}` (name list + voice.md in prompt; soft guarantee —
-  the UI says "in-voice, not guaranteed").
+  the UI says "in-voice, not guaranteed"). **422 without a
+  `names-<culture>.txt` seed list** (fed-or-refused) and on provider
+  failures **503**. The completion runs on the dedicated bounded LLM
+  pool, never on the default worker threadpool (ticket 97): when every
+  pool slot is busy (another name/world-options pass in flight) it
+  answers **503** `{"error": "every LLM request slot is busy — ..."}`
+  immediately instead of queueing the request silently.
 
 ### Simulation (B reads/week → G, M3)
 - `GET /api/campaign/{name}/simulation` → `{"clock":{"week","season"},

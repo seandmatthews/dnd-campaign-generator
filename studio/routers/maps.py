@@ -58,7 +58,8 @@ import yaml
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from routers.common import require_campaign, submit_campaign_job
+from routers.common import (LLMBusy, require_campaign, run_llm_off_pool,
+                            submit_campaign_job)
 
 router = APIRouter()
 
@@ -301,9 +302,13 @@ def _extract_json_object(text):
 
 
 @router.post("/api/campaign/{name}/world-options")
-def post_world_options(name: str, body: WorldOptionsBody):
+async def post_world_options(name: str, body: WorldOptionsBody):
     """Premise -> suggested worldgen options (one LLM pass; read-only —
-    this fills the form, it generates nothing)."""
+    this fills the form, it generates nothing). The completion runs on the
+    dedicated bounded LLM pool (routers.common.run_llm_off_pool, ticket
+    97): a minutes-long provider call must not occupy a default worker
+    thread and stall the quick routes behind it — a full pool is a 503,
+    never a silent wait."""
     require_campaign(name)
     premise = (body.premise or "").strip()
     if not premise:
@@ -312,10 +317,19 @@ def post_world_options(name: str, body: WorldOptionsBody):
     if len(premise) > 2000:
         raise HTTPException(status_code=422,
                             detail="premise must be under 2000 characters")
-    try:
+
+    def suggest():
+        # whole callable on the LLM pool thread: begin_run resets the
+        # thread-local ceiling on the same thread that meters the pass
+        # below (ticket 76's reset, ticket 97's thread)
         llm_client.begin_run()
-        raw = _extract_json_object(llm_client.complete(
+        return _extract_json_object(llm_client.complete(
             _WORLD_OPTIONS_PROMPT + premise, temperature=0.2, max_tokens=512))
+
+    try:
+        raw = await run_llm_off_pool(suggest)
+    except LLMBusy as e:  # the dedicated pool is full — refuse, not queue
+        raise HTTPException(status_code=503, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=503, detail=str(e))
     except ValueError as e:  # JSONDecodeError subclasses ValueError
