@@ -1,6 +1,6 @@
 # 89 — `update.cmd` mirrors an empty unpack over the install and says "Updated"
 
-**Status:** in-progress (2026-12-20)
+**Status:** completed (2026-12-21; first green Windows legs since 2026-12-03, CI run 50704093265)
 **Priority:** P1 — the friend-visible updater deletes the app tree it is updating, exits 0, and prints success
 **Area:** `release/templates/update.cmd`, `studio/tests/test_update_cmd.py`, `.gitattributes`
 **Found by:** CI's Windows legs, every push since `4cfcc99` (ticket 74, 2026-12-03); diagnosed 2026-12-20/21
@@ -89,7 +89,7 @@ Two smaller defects in the same steps, found while fixing:
 - [x] An unpack without `VERSION` never reaches the `/MIR` — pinned by `studio/tests/test_update_cmd.py::test_payload_without_version_never_reaches_the_mirror`
 - [x] The unpack is not `Expand-Archive`, runs under `Stop`, carries every refusal rule, is verified before the `robocopy ... /MIR`, and is retried exactly once; no `timeout /t` remains — pinned by `studio/tests/test_update_cmd.py::test_an_unverified_or_empty_unpack_never_reaches_the_mirror`
 - [x] The pre-existing end-to-end legs pass on Windows 11 with `TEMP` in both its long and its 8.3 short form (15/15, 2026-12-21)
-- [ ] The two legs pass on GitHub's `windows-latest` runners, py3.10 and 3.11 — the first green Windows legs since 2026-12-03
+- [x] The two legs pass on GitHub's `windows-latest` runners, py3.10 and 3.11 — the first green Windows legs since 2026-12-03 ([50704093265](https://github.com/seandmatthews/dnd-campaign-generator/actions/runs/50704093265), 2026-12-21: `studio` 834 passed / 0 failed on both, e2e 4/4 on both)
 
 ## Implementation notes (2026-12-21)
 

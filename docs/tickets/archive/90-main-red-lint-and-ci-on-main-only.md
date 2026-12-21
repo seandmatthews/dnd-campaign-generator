@@ -1,6 +1,6 @@
 # 90 — `main` red for 19 pushes: lint fails first, and CI only ever ran on `main`
 
-**Status:** in-progress (2026-12-20)
+**Status:** completed (2026-12-21; CI run 50704093265 green on all four legs)
 **Priority:** P2 — the repo's only automated check has reported nothing since 2026-10-27, and `release.yml`'s verify job runs the same lint, so no release can be cut
 **Area:** `studio/doctor.py`, `studio/tests/test_lock_flag_hygiene.py`, `studio/tests/test_review_fixes.py`, `studio/tests/test_simulation.py`, `.github/workflows/ci.yml`, `docs/WORKFLOW.md`
 **Found by:** CI history review 2026-12-20
@@ -44,7 +44,7 @@
 - [x] CI's exact lint command exits 0 — `ruff check agentic-simulator/src agentic-simulator/tests studio dnd-mapping/src verification/check.py release/build_release.py setup-tools.py run-tests.py` (ruff 0.16.9, 2026-12-20)
 - [x] The three touched test files pass with no assertion edited (41 passed)
 - [x] `ci.yml` has no `branches: [main]` filter and defines the concurrency group with `cancel-in-progress: true`; `docs/WORKFLOW.md` names the lint targets CI enforces — verified directly in the files
-- [ ] A `ci` run is green on all four legs (it needs ticket 89 for the Windows ones)
+- [x] A `ci` run is green on all four legs — [50704093265](https://github.com/seandmatthews/dnd-campaign-generator/actions/runs/50704093265) (2026-12-21), the first fully green run since 2026-10-27; it needed ticket 89 for the Windows ones
 
 ## Implementation notes (2026-12-20)
 
