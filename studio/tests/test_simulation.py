@@ -300,7 +300,6 @@ def test_create_state_lock_and_simulation_error_mapping(
     import contextlib
     import engines
     import routers.simulation as rs
-    import spine
     import yaml
 
     # 1. Verify ensure_publishable_409 runs inside campaign_lock_nowait on

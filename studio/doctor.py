@@ -780,7 +780,7 @@ def probe_llm(key, url=None, model=None):
     try:
         llm_client._check_http_url(url)
     except RuntimeError as e:
-        return False, str(e), f"fix LLM_BASE_URL in llm.env (use http:// or https://)"
+        return False, str(e), "fix LLM_BASE_URL in llm.env (use http:// or https://)"
     body = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": "Reply OK"}],

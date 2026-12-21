@@ -59,11 +59,16 @@ Traps and per-project notes:
   look at it. Python edits need a server restart to take effect —
   static JS reloads, Python does not.
 - Lint: `ruff check agentic-simulator/src agentic-simulator/tests studio
-  dnd-mapping/src run-tests.py` — the same targets CI enforces.
+  dnd-mapping/src verification/check.py release/build_release.py
+  setup-tools.py run-tests.py` — the same targets CI enforces (CI pins its
+  ruff; a different local ruff can report a different set).
 - CI (`.github/workflows/ci.yml`) runs the fast tier on ubuntu +
-  windows, py3.10 + 3.11, pinned installs. The Windows leg is not
-  optional: this is a Windows-first app (junctions, MAX_PATH handling,
-  WinError-32 log rotation are all Windows code paths).
+  windows, py3.10 + 3.11, pinned installs — on every lane's push, not only
+  main (ticket 90), with a newer push cancelling the superseded run. The
+  Windows leg is not optional: this is a Windows-first app (junctions,
+  MAX_PATH handling, WinError-32 log rotation are all Windows code paths),
+  and the `update.cmd` end-to-end legs run ONLY there — they skip
+  everywhere else. A red Windows leg is the updater failing, not noise.
 
 ## Live full-flow verification (periodic, agent-initiated)
 

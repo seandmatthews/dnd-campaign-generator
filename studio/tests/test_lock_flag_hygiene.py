@@ -436,7 +436,6 @@ def test_engine_lock_deadlock_bak_order_and_watchdog(
 
     # Also verify watchdog callback is a no-op once proc has exited (poll != None)
     captured_timer_cb = []
-    real_timer = threading.Timer
 
     class LateFiringTimer:
         def __init__(self, interval, fn):

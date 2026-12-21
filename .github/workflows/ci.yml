@@ -1,9 +1,22 @@
 name: ci
 
 on:
+  # Every lane, not only main (ticket 90). WORKFLOW.md's "merge only with
+  # the fast tier green on the lane" was a local-only promise: a run that
+  # starts on main can only report, after the fact - which is how 19
+  # consecutive red pushes landed on 2026-12-03 unnoticed. Tags are
+  # deliberately excluded here (release.yml owns them).
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
+  workflow_dispatch:
+
+# A push while a run is in flight cancels the superseded run of the same
+# ref instead of queueing a duplicate: those 19 pushes each ran four legs,
+# none of them ever cancelled (ticket 90).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

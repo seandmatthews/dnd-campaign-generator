@@ -648,7 +648,6 @@ def test_proposal_flows_canonical_key_and_transactional_linkify(
     import proposal_flows
     import proposals
     import publication
-    import spine
     import yaml
 
     monkeypatch.setattr(canon, "AVAILABLE", False)
