@@ -167,12 +167,12 @@ maps don't come in this flavor). Get it onto the table by hand:
 This is the always-true path: it works on a fresh install with nothing
 but the files the studio already made. (It is also exactly what the
 companion repo's *scenes publisher* automates — landing the map, scene,
-and lighting into a collection for you. While its golden-fixture capture
-is pending it hands you the `.uvtt` through its `_inbox/` and you do
-this drag. The drag is the feature either way. The *Table setup* card's
+and lighting into a collection for you. The *Table setup* card's
 **Publish site scene** button runs that publisher: pick the site, click,
-and the publisher's output shows under the button — an `_inbox/` note is
-the designed degrade, not an error; drag as above.)
+and the publisher's output shows under the button. If the vault runs a
+different Atlas version from the one the publisher was tested against,
+it puts the `.uvtt` in its `_inbox/` instead, and you do this drag —
+the designed degrade, not an error.)
 
 > **If Atlas says the walls are too crowded.** When you drag in a
 > `.uvtt`, Atlas checks the map's walls before importing. The notice

@@ -6,7 +6,7 @@ transposed off-canvas) and the 2026-10-23 ones (open doors dropped as
 uvtt assertion in the repo was a producer-side invariant — nothing
 anywhere imported a generated file the way the consumer does. This test
 runs gen -> render -> wrap, then loads the .uvtt through a vendored port
-of the companion's Atlas importer (dcg-avtt-integration v0.2.0, itself a
+of the companion's Atlas importer (dcg-avtt-integration v0.6.0, itself a
 port of Atlas's uvttToScene.ts — see atlas_import_port.py) and asserts
 DERIVED semantics: the numbers Atlas computes, not the bytes we wrote.
 

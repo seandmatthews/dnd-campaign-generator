@@ -61,7 +61,7 @@ def test_companion_is_pinned_by_commit_sha():
     SHA (a tag is a movable pointer server-side — the old "tags are
     immutable" claim was wrong)."""
     assert re.fullmatch(r"[0-9a-f]{40}", build_release.COMPANION_REV)
-    assert build_release.COMPANION_TAG == "v0.2.0"
+    assert build_release.COMPANION_TAG == "v0.6.0"
 
 
 # --------------------------------------------- download() verification
