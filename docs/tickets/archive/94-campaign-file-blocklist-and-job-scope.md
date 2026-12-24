@@ -27,3 +27,20 @@
 ## Implementation notes (2026-12-23)
 
 Finished from the 2026-12-21 WIP lane (`17b89cd`): fixed a test bug in `studio/tests/js/test_job_campaign_scope.cjs:79` where `setTimeout` instead of `realSetTimeout` allowed Node to exit early before running the assertions and Test 2, tightened the campaign regex in `core.js:137` to `[^/?]+`, updated `studio/API.md`, and verified `test_hardening.py`, `test_job_queue.py`, `test_job_campaign_scope.cjs`, `test_api_doc.py`, and `ruff`.
+
+**Follow-up, 2026-12-23 — the merge was red on the fast tier.** The
+lane was merged on those targeted tests; the first whole-repo
+`python run-tests.py` afterwards failed five JS suites:
+`studio-js-design-restore`, `-failure-honesty`, `-job-cancel-honesty`,
+`-maps-seed` and `-sessions-staging`. Their fetch stubs anchor the job
+routes at end-of-string (`/\/api\/jobs\/j1$/`), so the scoped poll and
+cancel URLs got the stub's loud 404 and each suite failed on its own next
+assertion: a done toast reading "World generation failed", a finished job
+that never filled the panel, a cancelled job reported as a failure, a 409
+refusal that never arrived. The product was right — the Playwright e2e
+passed against the real server, and all five went green with no product
+JS touched. Each mock now requires the scope for the campaign its test
+runs as (`…j1\?campaign=testvale$`, `…/cancel\?campaign=testvale$`),
+which is stricter than before: the route only answers when the watch
+sends that campaign. The lesson is the one `docs/WORKFLOW.md` already
+states — the fast tier for the WHOLE repo, not the touched files.

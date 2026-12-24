@@ -59,7 +59,7 @@ async function main() {
         reply: () => ({ running: null, queued: [], last_finished: {} }) },
       { method: 'POST', match: (u) => /\/simulation\/design$/.test(u),
         reply: () => ({ job_id: 'j-cancel', queued: true, queue_position: 1 }) },
-      { method: 'GET', match: (u) => /\/api\/jobs\/j-cancel$/.test(u),
+      { method: 'GET', match: (u) => /\/api\/jobs\/j-cancel\?campaign=ashfall$/.test(u),
         reply: () => CANCELLED_JOB },
     ]);
     const sec = document.querySelector('.tab-section[data-tab="sim"]');
@@ -107,7 +107,7 @@ async function main() {
         reply: () => ({ name: 'ashfall', git: true }) },
       { method: 'POST', match: (u) => /\/lore\/entries$/.test(u),
         reply: () => ({ job_id: 'j-cancel', queued: true }) },
-      { method: 'GET', match: (u) => /\/api\/jobs\/j-cancel$/.test(u),
+      { method: 'GET', match: (u) => /\/api\/jobs\/j-cancel\?campaign=ashfall$/.test(u),
         reply: () => CANCELLED_JOB },
     ]);
     const sec = document.querySelector('.tab-section[data-tab="world"]');
@@ -150,7 +150,7 @@ async function main() {
         reply: () => ({ name: 'ashfall', git: true }) },
       { method: 'POST', match: (u) => /\/lore\/pages\/missing$/.test(u),
         reply: () => ({ job_id: 'j-cancel', queued: true }) },
-      { method: 'GET', match: (u) => /\/api\/jobs\/j-cancel$/.test(u),
+      { method: 'GET', match: (u) => /\/api\/jobs\/j-cancel\?campaign=ashfall$/.test(u),
         reply: () => CANCELLED_JOB },
     ]);
     const sec = document.querySelector('.tab-section[data-tab="world"]');
@@ -199,7 +199,7 @@ async function main() {
         reply: () => ({ running: null, queued: [], last_finished: {} }) },
       { method: 'POST', match: (u) => /\/simulation\/(goal-review|forecast|week)$/.test(u),
         reply: () => ({ job_id: 'j-cancel', queued: true }) },
-      { method: 'GET', match: (u) => /\/api\/jobs\/j-cancel$/.test(u),
+      { method: 'GET', match: (u) => /\/api\/jobs\/j-cancel\?campaign=ashfall$/.test(u),
         reply: () => CANCELLED_JOB },
     ]);
     const sec = document.querySelector('.tab-section[data-tab="sim"]');
@@ -236,7 +236,7 @@ async function main() {
         reply: () => ({ seed: 'seed1', burgs: [] }) },
       { method: 'POST', match: (u) => /\/(world|maps\/world-map)$/.test(u),
         reply: () => ({ job_id: 'j-cancel', queued: true }) },
-      { method: 'GET', match: (u) => /\/api\/jobs\/j-cancel$/.test(u),
+      { method: 'GET', match: (u) => /\/api\/jobs\/j-cancel\?campaign=ashfall$/.test(u),
         reply: () => CANCELLED_JOB },
     ]);
     const sec = document.querySelector('.tab-section[data-tab="maps"]');

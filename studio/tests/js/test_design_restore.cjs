@@ -162,7 +162,7 @@ async function main() {
         reply: () => ({ __status: 404, error: 'none' }) },
       { method: 'POST', match: (u) => /\/simulation\/design$/.test(u),
         reply: () => ({ job_id: 'dj1', queued: false, queue_position: 0 }) },
-      { method: 'GET', match: (u) => /\/api\/jobs\/dj1$/.test(u),
+      { method: 'GET', match: (u) => /\/api\/jobs\/dj1\?campaign=testvale$/.test(u),
         reply: () => doneRecord({ id: 'dj1' }) },
       { method: 'POST', match: (u) => /\/simulation\/state$/.test(u),
         reply: () => ({ ok: true }) },

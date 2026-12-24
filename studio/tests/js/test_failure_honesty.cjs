@@ -214,13 +214,13 @@ async function main() {
     installFetch([
       { method: 'POST', match: (u) => /\/simulation\/week$/.test(u),
         reply: () => ({ job_id: 'jw' }) },
-      { method: 'GET', match: (u) => /\/api\/jobs\/jw$/.test(u),
+      { method: 'GET', match: (u) => /\/api\/jobs\/jw\?campaign=testvale$/.test(u),
         reply: () => cancelledAsked
           ? { id: 'jw', kind: 'sim-week', status: 'done', log_tail: [],
               result: {} }
           : { id: 'jw', kind: 'sim-week', status: 'queued', position: 0,
               log_tail: [] } },
-      { method: 'POST', match: (u) => /\/cancel$/.test(u),
+      { method: 'POST', match: (u) => /\/cancel\?campaign=testvale$/.test(u),
         reply: () => {
           cancelledAsked = true;
           return { __status: 409,

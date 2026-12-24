@@ -330,7 +330,7 @@ async function domTests() {
       { method: 'GET', match: (u) => /\/jobs$/.test(u), reply: () => ({ running: null, queued: [], last_finished: {} }) },
       { method: 'POST', match: (u) => /\/sessions\/s2\/extract$/.test(u),
         reply: () => ({ job_id: 'je1', queued: true }) },
-      { method: 'GET', match: (u) => /\/api\/jobs\/je1$/.test(u),
+      { method: 'GET', match: (u) => /\/api\/jobs\/je1\?campaign=ashfall$/.test(u),
         reply: () => ({ id: 'je1', status: 'cancelled', log_tail: [], result: null }) },
     ]);
     const sec = document.querySelector('.tab-section[data-tab="sessions"]');

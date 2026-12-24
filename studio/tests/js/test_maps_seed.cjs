@@ -96,7 +96,8 @@ async function main() {
           assert.strictEqual(req.body.seed, '1863');
           return { job_id: 'j1' };
         } },
-      { method: 'GET', match: (u) => /\/api\/jobs\/j1$/.test(u),
+      // ticket 94: the watch sends the job's own campaign as its scope
+      { method: 'GET', match: (u) => /\/api\/jobs\/j1\?campaign=testvale$/.test(u),
         reply: () => ({ id: 'j1', status: 'done', log_tail: [],
           result: { nations: 12, settlements: 362 } }) },
     ]);
