@@ -1,7 +1,7 @@
 """Ticket 52 pins: the friend-visible updater.
 
 update.cmd is real cmd driving real native tools (powershell, curl,
-certutil, Expand-Archive, robocopy), so the pins come in two layers:
+certutil, robocopy), so the pins come in two layers:
 text-shape asserts on the template (the contracts a glance cannot
 prove — the robocopy guards, the keystroke gate, the hash compare),
 and REAL end-to-end legs that run update.cmd against a scratch install
@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -125,17 +126,20 @@ def release_server():
     """A local stand-in for api.github.com
     /repos/.../releases/latest + the asset download."""
     state = {"tag": "v0.1.1", "zip_bytes": b"", "sha256": "",
-             "asset_name": "", "bad_hash": False}
+             "asset_name": "", "bad_hash": False, "extra_assets": []}
 
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == "/releases/latest":
                 sha = "0" * 64 if state["bad_hash"] else state["sha256"]
+                assets = list(state["extra_assets"]) + [{
+                    "name": state["asset_name"],
+                    "browser_download_url":
+                        f"http://127.0.0.1:{state['port']}/asset",
+                }]
                 body = json.dumps({
                     "tag_name": state["tag"],
-                    "assets": [{"name": state["asset_name"],
-                                "browser_download_url":
-                                    f"http://127.0.0.1:{state['port']}/asset"}],
+                    "assets": assets,
                     "body": f"asset: {state['asset_name']}\nsha256: {sha}\n",
                 }).encode()
                 self.send_response(200)
@@ -149,6 +153,11 @@ def release_server():
                                  str(len(state["zip_bytes"])))
                 self.end_headers()
                 self.wfile.write(state["zip_bytes"])
+            elif self.path == "/stale-asset":
+                self.send_response(200)
+                self.send_header("Content-Length", "5")
+                self.end_headers()
+                self.wfile.write(b"stale")
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -452,6 +461,254 @@ def test_update_cmd_tag_validation_self_copy_and_partial_recovery(
         version_block(NEW_STAMP, "v0.1.1")
 
 
+# ---------------- ticket 98: v0.1.1 shipped-updater hijack bridge ----------------
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+# The two updaters that shipped in v0.1.1, as the bytes that shipped -
+# stored byte for byte (-text in .gitattributes: cmd.exe resumes inside a
+# batch file by byte offset, so no checkout may touch their line endings;
+# the full exe carried 0a4174b with LF). resume = the byte cmd.exe holds
+# right after the script's own robocopy /MIR line, counted in those bytes.
+#   rev        where it shipped                                 sha256  resume
+SHIPPED_UPDATERS = (
+    ("0a4174b", "the full exe of 2026-10-26, 8,671 bytes with LF line endings",
+     "adbea7c2a0157e31390d3dd42687c7a8af6b7ac0ea2a77299ad9d8c2f6dbe9e6", 7838),
+    ("387d110", "the v0.1.1 GitHub app payload, 9,063 bytes with CRLF",
+     "2b86531602285ce4f5c54f3aaf94e83d2f9d62d4f95b2cff25de3a9ba535fe46", 8209),
+)
+# 0a4174b with CRLF line endings is not known to have shipped anywhere -
+# the exe's build tree was LF - but it is the form ticket 98 first
+# assumed, and a third guard costs one line.
+CRLF_0A4174B_OFFSET = 8024
+BRIDGE_GUARD = b"if not defined CS_UPDATER_012 goto :bridge_old_updater"
+
+
+def _crlf(raw):
+    return raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+
+def _resume_offset(raw_bytes):
+    """The byte cmd.exe holds right after the script's robocopy /MIR
+    line - counted in the bytes it is given, line endings included."""
+    idx = raw_bytes.index(b'robocopy "%UNPACK%')
+    return raw_bytes.index(b"\n", idx) + 1
+
+
+def _stderr_signal(stderr):
+    """stderr without curl's progress meter (its two header lines, its
+    --:--:-- rulers and its rows of numbers): what is left is the
+    updater's own - and every 'is not recognized' of a hijack."""
+    keep = []
+    for line in stderr.splitlines():
+        s = line.strip()
+        if not s or "Xferd" in s or "Dload" in s:
+            continue
+        if re.fullmatch(r"[\d\s:%.kMG\-]+", s):
+            continue
+        keep.append(line)
+    return keep
+
+
+def _assert_guard_at(template, offset, what):
+    actual = template[offset:offset + len(BRIDGE_GUARD)]
+    assert actual == BRIDGE_GUARD, (
+        f"update.cmd byte {offset} ({what}) is {actual!r}, expected "
+        f"{BRIDGE_GUARD!r} - re-pad the rem lines above the guards "
+        "(release/README.md)")
+
+
+def test_ticket_98_guard_lines_land_at_exact_shipped_resume_offsets():
+    """Ticket 98 structural pin. Both updaters that shipped in v0.1.1
+    (0a4174b and 387d110) lacked the self-copy, so their robocopy /MIR
+    replaces them on disk and cmd.exe goes on reading the NEW update.cmd
+    at the byte each had reached - 7,838 for 0a4174b as the full exe
+    shipped it (LF) and 8,209 for 387d110 as the GitHub payload shipped
+    it (CRLF). The fixtures are the bytes that shipped, pinned by hash; a
+    guard line must START at each offset; and :bridge_old_updater captures
+    ERRORLEVEL into RC BEFORE the log line can clobber it (ticket 74)."""
+    crlf = _crlf(UPDATE_CMD.read_bytes())
+    assert b'set "CS_UPDATER_012=1"\r\n' in crlf[:200], \
+        "CS_UPDATER_012 must be defined at the top of the new script"
+    assert crlf.count(BRIDGE_GUARD) == 3, "exactly one guard per pinned offset"
+    for rev, shipped_in, digest, offset in SHIPPED_UPDATERS:
+        fixture = FIXTURES / f"update-{rev}.cmd"
+        assert fixture.is_file(), f"missing shipped fixture {fixture}"
+        shipped = fixture.read_bytes()
+        assert hashlib.sha256(shipped).hexdigest() == digest, (
+            f"{fixture.name} is no longer the bytes that shipped in "
+            f"{shipped_in} - a checkout or an editor rewrote it? It is "
+            "-text in .gitattributes for exactly that reason")
+        assert _resume_offset(shipped) == offset, rev
+        _assert_guard_at(crlf, offset, f"{rev}, as shipped in {shipped_in}")
+    exe = (FIXTURES / "update-0a4174b.cmd").read_bytes()
+    assert _resume_offset(_crlf(exe)) == CRLF_0A4174B_OFFSET
+    _assert_guard_at(crlf, CRLF_0A4174B_OFFSET,
+                     "0a4174b with CRLF line endings")
+    text = crlf.decode("utf-8")
+    bridge = text[text.index("\n:bridge_old_updater"):]
+    rc_pos = bridge.index('set "RC=%ERRORLEVEL%"')
+    log_pos = bridge.index('>> "%DEST%\\install-log.txt"')
+    chk_pos = bridge.index("if %RC% GEQ 8")
+    assert rc_pos < log_pos < chk_pos, \
+        ":bridge_old_updater must capture RC before logging (ticket 74 rule)"
+
+
+@pytest.mark.parametrize("rev,shipped_in,digest,offset", SHIPPED_UPDATERS,
+                         ids=[s[0] for s in SHIPPED_UPDATERS])
+def test_shipped_v011_updater_bridges_cleanly_into_current_template(
+        rev, shipped_in, digest, offset, tmp_path, release_server,
+        monkeypatch):
+    """Ticket 98 end-to-end pin: run each unmodified shipped v0.1.1
+    update.cmd - the bytes that shipped - against a scratch install
+    serving a payload that carries the current release/templates/
+    update.cmd. After robocopy /MIR swaps update.cmd out from under
+    cmd.exe, execution must jump straight into :bridge_old_updater: no
+    stray command first (nothing on stderr but curl's meter), robocopy's
+    own exit code intact, the swap finished, .install-complete stamped,
+    .update-backup and the %TEMP% leftovers removed, exit 0.
+
+    The 0a4174b leg is the one ticket 98 got wrong first: its fixture was
+    reconstructed from git with CRLF line endings (resume at 8,024), but
+    the exe shipped it with LF (resume at 7,838). Guarded at 8,024 only,
+    this leg ran one garbage command - '----' is not recognized - fell
+    through to that guard with ERRORLEVEL 9009, and the bridge refused a
+    swap that had succeeded: exit 1, no completion stamp, backup kept."""
+    scratch = _scratch_temp(tmp_path, monkeypatch)
+    install = tmp_path / f"installed-{rev}"
+    make_install(install, "v0.1.1", stamp=OLD_STAMP)
+    shipped = (FIXTURES / f"update-{rev}.cmd").read_bytes()
+    assert hashlib.sha256(shipped).hexdigest() == digest
+    (install / "update.cmd").write_bytes(shipped)
+
+    v012_stamp = "0.1.2+20261223000000+v0.2.0+atlas-0.7.1"
+    payload = _zip_of([
+        ("VERSION", version_block(v012_stamp, "v0.1.2")),
+        ("studio/server.py", "new v0.1.2 app code\n"),
+        ("dnd-mapping/src/battlemap.py", "new mapping code\n"),
+        ("update.cmd", UPDATE_CMD.read_bytes()),
+    ])
+    release_server["tag"] = "v0.1.2"
+    release_server["zip_bytes"] = payload
+    release_server["asset_name"] = "CampaignStudio-app-0.1.2+test.zip"
+    release_server["sha256"] = hashlib.sha256(payload).hexdigest()
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    free = probe.getsockname()[1]
+    probe.close()
+    env = {**os.environ,
+           "TEMP": str(scratch),
+           "TMP": str(scratch),
+           "CAMPAIGN_STUDIO_HOME": str(install),
+           "UPDATE_API_BASE":
+               f"http://127.0.0.1:{release_server['port']}/releases/latest",
+           "STUDIO_PORT": str(free),
+           "STUDIO_NO_BROWSER": "1"}
+    r = subprocess.run(["cmd", "/c", str(install / "update.cmd")],
+                       input="Y\r\n", capture_output=True, text=True,
+                       errors="replace", env=env, timeout=300)
+    assert r.returncode == 0, f"{rev} failed:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+    assert "Updated to v0.1.2" in r.stdout, r.stdout
+    assert "Nothing was changed" not in r.stdout, r.stdout
+    assert "Press any key" not in r.stdout, r.stdout
+    assert _stderr_signal(r.stderr) == [], \
+        f"unexpected stderr: {_stderr_signal(r.stderr)!r}"
+    # swap landed + completion stamp matches new VERSION byte-for-byte
+    assert (install / "VERSION").read_text(encoding="utf-8") == \
+        version_block(v012_stamp, "v0.1.2")
+    assert (install / ".install-complete").read_bytes() == \
+        (install / "VERSION").read_bytes()
+    assert (install / "studio" / "server.py").read_text() == \
+        "new v0.1.2 app code\n"
+    assert (install / "update.cmd").read_bytes() == UPDATE_CMD.read_bytes()
+    assert not (install / "studio" / "stray.txt").exists()
+    # cleanup complete: no .update-backup and no %TEMP% leftovers
+    assert not (install / ".update-backup").exists()
+    assert not (scratch / "cs-update-app.zip").exists()
+    assert not (scratch / "cs-update-app").exists()
+    assert not (scratch / "cs-update-meta.txt").exists()
+    # guarded survivors untouched & completion logged
+    assert (install / "llm.env").read_bytes() == \
+        b"LLM_API_KEY=rotated-by-the-friend\r\n"
+    assert (install / "campaign-data" / "campaigns" / "kept" /
+            "campaign.yaml").is_file()
+    assert (install / "runtime" / "token.txt").read_text() == "keep-runtime\n"
+    assert (install / "dnd-mapping" / "tools" /
+            "token.txt").read_text() == "keep-tools\n"
+    log = (install / "install-log.txt").read_text(encoding="utf-8")
+    assert "installer was here" in log
+    # the bridge saw robocopy's own exit code (below 8 = nothing failed),
+    # not a stray command's - the 9009 the 8,024-only layout produced
+    assert re.search(r"update robocopy exit [0-7] \(target v0\.1\.2\)", log), log
+    assert "update complete - v0.1.2" in log
+
+
+# ---------------- updater hardening pins (v0.1.2) ----------------
+
+def test_choice_eof_never_bypasses_consent_gate(
+        tmp_path, release_server, monkeypatch):
+    """choice /C YN returns ERRORLEVEL 0 on EOF / closed stdin; gating only
+    on `if errorlevel 2` let 0 fall through and overwrite the install with
+    zero keystroke. Positive `if not "%ERRORLEVEL%"=="1"` keeps current."""
+    _scratch_temp(tmp_path, monkeypatch)
+    install = tmp_path / "installed"
+    make_install(install, "v0.1.0")
+    _serve(release_server, make_payload(NEW_STAMP, "v0.1.1"))
+    r = run_update(install, release_server, keystroke="")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Kept current" in r.stdout, r.stdout
+    assert "Updated to" not in r.stdout, r.stdout
+    _assert_install_untouched(install)
+
+
+def test_release_asset_matched_by_body_asset_name(
+        tmp_path, release_server, monkeypatch):
+    """When a re-uploaded release briefly carries an older CampaignStudio-app-*
+    asset ahead of the new one, update.cmd matches the `asset:` filename in
+    the release body instead of blindly grabbing Select-Object -First 1."""
+    _scratch_temp(tmp_path, monkeypatch)
+    install = tmp_path / "installed"
+    make_install(install, "v0.1.0")
+    release_server["extra_assets"] = [{
+        "name": "CampaignStudio-app-0.1.0+stale.zip",
+        "browser_download_url":
+            f"http://127.0.0.1:{release_server['port']}/stale-asset",
+    }]
+    _serve(release_server, make_payload(NEW_STAMP, "v0.1.1"))
+    r = run_update(install, release_server)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Updated to v0.1.1" in r.stdout, r.stdout
+    assert (install / "studio" / "server.py").read_text() == "new app code\n"
+
+
+def test_interactive_pause_gated_on_studio_no_browser():
+    """Double-clicking update.cmd must pause on exit so the friend can read
+    Updated/Already at/error messages; headless runs (STUDIO_NO_BROWSER set)
+    skip the pause."""
+    text = UPDATE_CMD.read_text(encoding="utf-8")
+    for label in ("\n:ok\n", "\n:fail\n", "\n:bridge_old_updater\n"):
+        pos = text.index(label)
+        chunk = text[pos:pos + 1600]
+        assert "if not defined STUDIO_NO_BROWSER" in chunk, label
+        assert "pause >nul" in chunk, label
+    # ...and at every exit of the STAGED copy the pause comes BEFORE the
+    # :drop_self_copy call. Its deleter fires one ping beat after it is
+    # started; with the pause after it, it deleted the running script
+    # under a friend still reading - seen live: exit code 1 and "The
+    # system cannot find the path specified." after a GOOD update. (The
+    # staging refusal deletes synchronously: it still executes from the
+    # install, so its order is not pinned here.)
+    staged = (text[text.index("Could not create temporary staging dir"):
+                   text.index('set "ZIP=')]
+              + text[text.index("\n:ok\n"):text.index("\nrem -- 93.")])
+    exits = re.split(r"exit /b \d+", staged)
+    assert len(exits) == 4, "the work-dir refusal, :ok and :fail"
+    for block in exits[:-1]:
+        assert "call :drop_self_copy" in block, block
+        assert block.index("pause >nul") < block.index("call :drop_self_copy"), \
+            "pause must precede :drop_self_copy:\n" + block
+
+
 # ---------------- ticket 89: an unpack that is not a complete payload ----------------
 
 def _zip_of(entries):
@@ -641,4 +898,65 @@ def test_the_partial_recovery_path_leaves_no_self_copy_in_temp(
     assert r.returncode == 0, r.stdout + r.stderr
     assert "Keeping existing backup" in r.stdout, r.stdout
     assert (install / "studio" / "server.py").read_text() == "new app code\n"
+    _wait_for_self_copy_gone(scratch)
+
+
+def test_an_interactive_update_pauses_before_the_self_copy_is_dropped(
+        tmp_path, release_server, monkeypatch):
+    """The leg no other pin could see: every other run sets
+    STUDIO_NO_BROWSER and never pauses. This one runs the updater the way
+    a double-click does - the consent keystroke, then nothing while the
+    friend reads "Press any key to close." long past the deleter's one
+    ping beat, then a key. With the pause after :drop_self_copy (an
+    ordering that reached this working tree uncommitted) the deleter had
+    removed the running script meanwhile: exit code 1 and "The system
+    cannot find the path specified." after a GOOD update."""
+    scratch = _scratch_temp(tmp_path, monkeypatch)
+    install = tmp_path / "installed"
+    make_install(install, "v0.1.0")
+    _serve(release_server, make_payload(NEW_STAMP, "v0.1.1"))
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    free = probe.getsockname()[1]
+    probe.close()
+    env = {k: v for k, v in os.environ.items() if k != "STUDIO_NO_BROWSER"}
+    env.update({
+        "CAMPAIGN_STUDIO_HOME": str(install),
+        "UPDATE_API_BASE":
+            f"http://127.0.0.1:{release_server['port']}/releases/latest",
+        "STUDIO_PORT": str(free),
+    })
+    p = subprocess.Popen(["cmd", "/c", str(UPDATE_CMD)],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, env=env)
+    try:
+        p.stdin.write("Y")  # the consent keystroke; the pipe stays open
+        p.stdin.flush()
+        # the swap is complete once the snapshot is cleaned up - the
+        # script is then a few lines from its pause
+        done = version_block(NEW_STAMP, "v0.1.1")
+        stamp = install / ".install-complete"
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if (not (install / ".update-backup").exists() and stamp.is_file()
+                    and stamp.read_text(encoding="utf-8") == done):
+                break
+            assert p.poll() is None, \
+                f"the updater exited ({p.returncode}) before its pause"
+            time.sleep(0.25)
+        else:
+            pytest.fail("the swap never completed")
+        time.sleep(5)  # well past the deleter's one ping beat
+        p.stdin.write("\r\n")
+        p.stdin.flush()
+        out, err = p.communicate(timeout=60)
+    finally:
+        if p.poll() is None:  # never leave an updater parked on a pipe
+            p.kill()
+    assert "Updated to v0.1.1" in out, out
+    assert "Press any key to close." in out, out
+    assert "cannot find the path" not in err.lower(), \
+        "the deleter removed the running script during the pause:\n" + err
+    assert p.returncode == 0, out + err
+    assert stamp.read_text(encoding="utf-8") == done
     _wait_for_self_copy_gone(scratch)

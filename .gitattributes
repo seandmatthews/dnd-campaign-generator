@@ -7,3 +7,7 @@
 *.map binary
 *.json text
 *.uvtt binary
+# the shipped-updater fixtures are bytes, not text: cmd.exe resumes inside
+# a batch file by byte offset, so their line endings must survive every
+# checkout untouched (the 2026-10-26 exe shipped 0a4174b with LF)
+studio/tests/fixtures/update-*.cmd -text

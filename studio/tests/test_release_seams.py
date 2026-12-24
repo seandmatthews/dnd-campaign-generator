@@ -285,19 +285,19 @@ def test_install_cmd_gates_the_fast_path_on_a_completion_stamp():
 
 
 def test_install_cmd_preserves_an_installed_llm_env():
-    """/XF must take the BARE name and exist only when an installed copy
-    does. The forms that mirror /XD's full-path trick do not work for
-    files: robocopy ignored a full DEST path (the payload's copy still
-    overwrote the file in testing), and a full SOURCE path stops the
-    copy but not the /MIR extra-DELETION when a keyless payload ships
-    without an llm.env — both proven against the real robocopy below
-    and in build_release.py's verify_update."""
+    """/XF must take the BARE name and preserve install-log.txt always plus
+    llm.env once an installed copy exists; /XD also preserves .update-backup
+    so a full-exe reinstall never wipes update history or an interrupted
+    update.cmd snapshot, and .install-complete copy errors are checked."""
     text = INSTALL_CMD.read_text(encoding="ascii")
-    assert 'if exist "%DEST%\\llm.env" set "KEEP_KEY=/XF llm.env"' in text
-    assert 'set "KEEP_KEY="' in text  # first install mirrors WITHOUT /XF
+    assert 'if exist "%DEST%\\llm.env" set "KEEP_KEY=llm.env"' in text
+    assert 'set "KEEP_KEY="' in text  # first install mirrors WITHOUT llm.env
     mirror = next(ln for ln in text.splitlines()
                   if ln.startswith("robocopy"))
-    assert "%KEEP_KEY%" in mirror, mirror
+    assert "/XF install-log.txt %KEEP_KEY%" in mirror, mirror
+    assert '"%DEST%\\.update-backup"' in mirror, mirror
+    stamp = text.index('copy /y "%SRC%VERSION" "%DEST%\\.install-complete"')
+    assert "if errorlevel 1" in text[stamp:stamp + 250]
 
 
 def test_make_sfx_names_the_exe_with_the_full_version_stamp(tmp_path,
@@ -447,6 +447,76 @@ def test_robocopy_xf_llm_env_survives_a_keyless_payload(tmp_path):
     assert r.returncode < 8, r.stdout + r.stderr
     assert (dest / "llm.env").read_text(encoding="ascii") \
         == "LLM_API_KEY=rotated-by-friend\n"
+
+
+@pytest.mark.skipif(sys.platform != "win32"
+                    or shutil.which("robocopy") is None,
+                    reason="robocopy mirror semantics — Windows")
+@pytest.mark.parametrize("installed_key", [False, True],
+                         ids=["first-install", "upgrade"])
+def test_install_cmd_mirror_line_keeps_the_log_and_an_interrupted_backup(
+        tmp_path, installed_key):
+    """install.cmd's OWN mirror line - read from the template, %SRC%,
+    %DEST% and %KEEP_KEY% expanded the way cmd expands them - run by the
+    real robocopy in both of its shapes. A full-exe reinstall must not
+    wipe what update.cmd leaves in the install: the install log (a /MIR
+    extra once the payload stopped carrying one) and an interrupted
+    update's .update-backup. Everything else on the dest side that the
+    payload lacks is still deleted - that is the /MIR contract, and it is
+    what makes install.cmd's next run re-stamp instead of trusting a
+    stale .install-complete."""
+    src, dest = tmp_path / "src", tmp_path / "dest"
+    src.mkdir()
+    (src / "VERSION").write_text("0.1.2+new-payload\n", encoding="ascii")
+    (src / "app.txt").write_text("new app\n", encoding="ascii")
+
+    mirror_line = next(ln for ln in
+                       INSTALL_CMD.read_text(encoding="ascii").splitlines()
+                       if ln.startswith('robocopy "%SRC%." "%DEST%" /MIR'))
+    assert mirror_line.endswith(" >nul"), mirror_line
+
+    def argv(keep_key):
+        line = mirror_line[:-len(" >nul")]
+        for var, val in (("%SRC%", str(src)), ("%DEST%", str(dest)),
+                         ("%KEEP_KEY%", keep_key)):
+            line = line.replace(var, val)
+        assert "%" not in line, f"unexpanded variable in: {line}"
+        return [tok.strip('"')
+                for tok in re.findall(r'"[^"]*"|\S+', line)]
+
+    # the install a full exe arrives at after an update.cmd was interrupted
+    dest.mkdir()
+    (dest / "VERSION").write_text("0.1.1+old\n", encoding="ascii")
+    (dest / ".install-complete").write_text("0.1.1+old\n", encoding="ascii")
+    (dest / "install-log.txt").write_text(
+        "installer was here\nupdate robocopy exit 16 (target v0.1.2)\n",
+        encoding="ascii")
+    (dest / ".update-backup" / "studio").mkdir(parents=True)
+    (dest / ".update-backup" / "studio" / "server.py").write_text(
+        "old app\n", encoding="ascii")
+    (dest / "stray.txt").write_text("not in the payload\n", encoding="ascii")
+    if installed_key:
+        (dest / "llm.env").write_text("LLM_API_KEY=rotated-by-friend\n",
+                                      encoding="ascii")
+
+    r = subprocess.run(argv("llm.env" if installed_key else ""),
+                       capture_output=True, text=True, check=False)
+    assert r.returncode < 8, r.stdout + r.stderr
+    # kept across the reinstall
+    assert (dest / "install-log.txt").read_text(encoding="ascii") \
+        == "installer was here\nupdate robocopy exit 16 (target v0.1.2)\n"
+    assert (dest / ".update-backup" / "studio" / "server.py") \
+        .read_text(encoding="ascii") == "old app\n"
+    # the mirror itself
+    assert (dest / "VERSION").read_text(encoding="ascii") \
+        == "0.1.2+new-payload\n"
+    assert (dest / "app.txt").read_text(encoding="ascii") == "new app\n"
+    assert not (dest / "stray.txt").exists(), "the /MIR contract"
+    assert not (dest / ".install-complete").exists(), \
+        "the stale stamp must go, so the next run re-stamps"
+    if installed_key:
+        assert (dest / "llm.env").read_text(encoding="ascii") \
+            == "LLM_API_KEY=rotated-by-friend\n"
 
 
 @pytest.mark.skipif(sys.platform != "win32"
@@ -680,6 +750,7 @@ def test_launch_and_start_bat_hardening():
     injection) and uses -X utf8; start.bat validates Python >= 3.10 and
     uses choice instead of injectable set /p."""
     launch = (RELEASE / "templates" / "launch.cmd").read_text(encoding="utf-8")
+    assert "$ErrorActionPreference='Stop'" in launch
     assert "$env:CS_ROOT" in launch
     assert "'%ROOT%" not in launch
     assert "-X utf8 server.py" in launch and "-X utf8 run.py" in launch

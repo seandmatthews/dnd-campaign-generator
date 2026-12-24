@@ -20,8 +20,9 @@ The same stage packs three payload archives beside the exe:
 
 - `CampaignStudio-app-<stamp>.zip` — studio + engine + dnd-mapping
   source + docs + launch scripts + the pinned companion, **as a ZIP**:
-  the friend's machine unpacks it with native `Expand-Archive`, so the
-  updater never needs 7-Zip. No runtimes, no tools, **never a key**:
+  the friend's machine unpacks it with .NET `ZipFile::OpenRead` via
+  PowerShell (ticket 89), so the updater never needs 7-Zip. No runtimes,
+  no tools, **never a key**:
   this is what an update delivers, and an update must not touch the
   installed `llm.env`.
 - `CampaignStudio-runtime-py<ver>-node-<ver>.7z` — the bundled Python
@@ -53,6 +54,38 @@ parses. Build a handout exe as `--release v0.1.1` to stamp it with the
 release it belongs to (CI writes the tag itself); without either, the
 block records `local` and the updater still works, offering the latest
 with both tags printed.
+
+**One-hop bridge for the v0.1.1 updaters (ticket 98):** the two
+`update.cmd` scripts that shipped in v0.1.1 had no self-copy, so their own
+`robocopy /MIR` overwrote them on disk mid-run and cmd.exe went on reading
+the NEW `update.cmd` at the byte each had reached. Three guard lines
+(`if not defined CS_UPDATER_012 goto :bridge_old_updater`) sit exactly at
+those bytes, so each script jumps to `:bridge_old_updater` and finishes
+its swap:
+
+| byte | script | as it shipped |
+|---|---|---|
+| 7,838 | `0a4174b` | the full exe of 2026-10-26 — 8,671 bytes, **LF** |
+| 8,024 | `0a4174b` | the same script with CRLF (not known to have shipped) |
+| 8,209 | `387d110` | the v0.1.1 GitHub payload — 9,063 bytes, CRLF |
+
+The offset is counted in the bytes a friend actually has, so line endings
+count: one script is two different offsets with LF and with CRLF, and the
+ticket first pinned the wrong one. That is why
+`studio/tests/fixtures/update-*.cmd` hold the shipped bytes themselves
+(pinned by SHA-256 in the test) and are `-text` in `.gitattributes`.
+
+**An edit above the last guard means re-padding.** Each guard must START
+at its byte, so the `rem` lines between the consent prompt and the guards
+are sized to make it so (a pad line is `rem `, any body, CRLF; a guard is
+56 bytes). To re-pad: replace everything between the consent prompt's `)`
+and the `rem -- 5.` banner with pad lines and the three guards, then put
+the explanation back under the last guard. Keep that region `rem` lines
+only, keep the file CRLF, and run
+`test_ticket_98_guard_lines_land_at_exact_shipped_resume_offsets` — it
+names the byte that moved. The bridge exists for one hop and can go once
+no install older than the first self-copying updater can still run an
+update.
 
 ## What the exe does on the friend's machine
 

@@ -15,7 +15,7 @@ rem (STUDIO_NO_BROWSER set, used by the build's smoke tests) skip this.
 if defined STUDIO_NO_BROWSER goto :boot
 if exist "%ROOT%runtime\.shortcut-created" goto :boot
 set "CS_ROOT=%ROOT%"
-powershell -NoProfile -Command "$r=$env:CS_ROOT; $w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\Campaign Studio.lnk'); $s.TargetPath=$r+'launch.cmd'; $s.WorkingDirectory=$r; $s.IconLocation=$r+'runtime\python\python.exe,0'; $s.Save()" >nul 2>&1
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $r=$env:CS_ROOT; $w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\Campaign Studio.lnk'); $s.TargetPath=$r+'launch.cmd'; $s.WorkingDirectory=$r; $s.IconLocation=$r+'runtime\python\python.exe,0'; $s.Save()" >nul 2>&1
 if not errorlevel 1 type nul > "%ROOT%runtime\.shortcut-created" 2>nul
 
 :boot

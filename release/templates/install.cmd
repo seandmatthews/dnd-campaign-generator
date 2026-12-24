@@ -25,7 +25,7 @@ if not errorlevel 1 (
   echo   Campaign Studio looks like it is still running ^(port "%PROBE_PORT%"^).
   echo   Close its console window first, then run the installer again -
   echo   updating while it is open leaves a half-copied install.
-  echo [%DATE% %TIME%] refused: a studio is listening on port "%PROBE_PORT%" >> "%DEST%\install-log.txt"
+  if exist "%DEST%" echo [%DATE% %TIME%] refused: a studio is listening on port "%PROBE_PORT%" >> "%DEST%\install-log.txt"
   if not defined STUDIO_NO_BROWSER pause
   exit /b 1
 )
@@ -63,7 +63,7 @@ if exist "%DEST%\campaigns" if not exist "%DEST%\campaign-data\campaigns" (
   if errorlevel 1 (
     echo   Could not move the old campaigns\ dir ^(a Studio window may be
     echo   running^). It is left in place; close the Studio and run
-    echo     python studio\doctor.py --migrate-data-root
+    echo     runtime\python\python.exe studio\doctor.py --migrate-data-root
     echo   from the install dir to finish the move.
   )
   echo [%DATE% %TIME%] legacy campaigns\ migration attempted >> "%DEST%\install-log.txt"
@@ -81,9 +81,11 @@ rem /XD's full-path trick do NOT work for files: robocopy ignores a full
 rem DEST path (the payload's copy still overwrote the file in testing),
 rem and a full SOURCE path stops the copy but not the /MIR extra-DELETION
 rem when a keyless payload ships without an llm.env.
+rem Keep install-log.txt and .update-backup across full-exe upgrades so a
+rem reinstall never wipes update history or an interrupted update.cmd backup.
 set "KEEP_KEY="
-if exist "%DEST%\llm.env" set "KEEP_KEY=/XF llm.env"
-robocopy "%SRC%." "%DEST%" /MIR /XD "%SRC%campaign-data" "%DEST%\campaign-data" "%DEST%\campaigns" %KEEP_KEY% /R:5 /W:2 /NFL /NDL /NJH /NJS /NP >nul
+if exist "%DEST%\llm.env" set "KEEP_KEY=llm.env"
+robocopy "%SRC%." "%DEST%" /MIR /XD "%SRC%campaign-data" "%DEST%\campaign-data" "%DEST%\campaigns" "%DEST%\.update-backup" /XF install-log.txt %KEEP_KEY% /R:5 /W:2 /NFL /NDL /NJH /NJS /NP >nul
 set "RC=%ERRORLEVEL%"
 echo [%DATE% %TIME%] robocopy exit %RC% >> "%DEST%\install-log.txt"
 if %RC% GEQ 8 (
@@ -93,7 +95,12 @@ if %RC% GEQ 8 (
   echo   complete, so the next run of the same exe recopies everything.
 ) else (
   copy /y "%SRC%VERSION" "%DEST%\.install-complete" >nul
-  echo [%DATE% %TIME%] mirror complete - completion stamp written >> "%DEST%\install-log.txt"
+  if errorlevel 1 (
+    echo   Warning: could not write completion stamp ^(.install-complete^).
+    echo [%DATE% %TIME%] mirror complete - completion stamp FAILED >> "%DEST%\install-log.txt"
+  ) else (
+    echo [%DATE% %TIME%] mirror complete - completion stamp written >> "%DEST%\install-log.txt"
+  )
 )
 rem the mirror never touches the data dir: seed it on first install only.
 if not exist "%DEST%\campaign-data" robocopy "%SRC%campaign-data" "%DEST%\campaign-data" /E /R:5 /W:2 /NFL /NDL /NJH /NJS /NP >nul

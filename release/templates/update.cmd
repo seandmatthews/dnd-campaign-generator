@@ -1,31 +1,15 @@
 @echo off
 setlocal
-rem The friend-visible updater (ticket 52, hardened ticket 74). Double-click
-rem this in the install root (or run it from anywhere): it asks the repo's
-rem latest GitHub release, compares it to this install's stamp block,
-rem downloads the app payload (a few MB), hash-verifies it against the
-rem release body, snapshots the current app files, then mirrors the app
-rem surface over the install. It NEVER touches campaign-data/, llm.env,
-rem runtime/, or dnd-mapping\tools\ - the once-shipped packs and the
-rem friend's data and key stay exactly as they are. Explicit, never
-rem silent: every step prints what it is doing, and any failed check
-rem keeps the current tree and says so plainly. launch.cmd NEVER calls
-rem this - updating is a gesture the DM chooses.
-rem
-rem The native-tool chain, so a friend needs nothing installed:
-rem   powershell (always present)  - query the release, parse it; unpack
-rem                                  the payload with .NET (7a); waits
-rem   curl.exe (Windows 10 1803+)  - download the payload
-rem   certutil (always present)    - SHA256 the download
-rem   robocopy (always present)    - snapshot + swap
-rem   ping (always present)        - the one-second beat before the
-rem                                  detached removal of the staging copy
-rem UPDATE_API_BASE overrides the releases/latest URL - test seam only.
+set "CS_UPDATER_012=1"
+rem Campaign Studio updater (tickets 52, 74, 89, 93, 98). Queries the
+rem latest GitHub release, compares app-release:, downloads + SHA256-checks
+rem the app ZIP, snapshots the app tree, and mirrors over the install while
+rem keeping campaign-data/, llm.env, runtime/, and dnd-mapping\tools\.
+rem Native tools: powershell (.NET ZipFile), curl, certutil, robocopy, ping.
+rem UPDATE_API_BASE overrides releases/latest (test seam only).
 
-rem -- 0. stage a copy in TEMP and transfer control without `call` so
-rem       robocopy /MIR never overwrites the script cmd.exe is reading.
-rem       That copy is what lets this script survive its own swap; it is
-rem       removed again on every exit path (:drop_self_copy, ticket 93) --
+rem -- 0. stage a copy in TEMP so robocopy /MIR never overwrites the
+rem       running script (ticket 74); removed on exit (:drop_self_copy, 93) --
 if defined CS_UPDATE_STAGED goto :staged
 set "CS_UPDATE_STAGED=1"
 set "CS_SELF_DIR=%TEMP%\cs-update-self-%RANDOM%-%RANDOM%"
@@ -37,6 +21,7 @@ if errorlevel 1 (
   rem just made, so the removal can be synchronous here. Every exit below
   rem runs FROM the folder and must detach first - :drop_self_copy.
   rmdir /s /q "%CS_SELF_DIR%" >nul 2>&1
+  if not defined STUDIO_NO_BROWSER pause >nul
   exit /b 1
 )
 "%CS_SELF_DIR%\update.cmd" %*
@@ -52,6 +37,11 @@ set "WORK=%TEMP%\cs-update-work-%RANDOM%-%RANDOM%"
 mkdir "%WORK%" 2>nul
 if not exist "%WORK%" (
   echo   Could not create temporary staging dir in "%TEMP%". Nothing was changed.
+  rem pause BEFORE :drop_self_copy at every exit of the staged copy (the
+  rem deleter fires one ping beat later and would delete this script
+  rem under a friend still reading - seen live: exit code 1 and "The
+  rem system cannot find the path specified." after a GOOD update).
+  if not defined STUDIO_NO_BROWSER pause >nul
   call :drop_self_copy
   exit /b 1
 )
@@ -108,7 +98,7 @@ echo.
 echo   Checking for a newer release ...
 if exist "%META%" del "%META%" >nul 2>&1
 set "CS_API=%API%"
-powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $api=$env:CS_API; $r = Invoke-RestMethod -Uri $api -TimeoutSec 30; $tag = [string]$r.tag_name; if ($tag -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$') { throw ('unsafe release tag: ' + $tag) }; $a = $r.assets | Where-Object { $_.name -like 'CampaignStudio-app-*' } | Select-Object -First 1; if (-not $a) { throw 'the latest release carries no CampaignStudio-app-* asset' }; $u = [string]$a.browser_download_url; $uri = $null; if (-not [Uri]::TryCreate($u, [UriKind]::Absolute, [ref]$uri)) { throw 'unparseable asset URL' }; $localTest = ($api -match '^http://(127\.0\.0\.1|localhost)(:[0-9]+)?/'); if ($uri.Scheme -ne 'https' -and -not ($localTest -and $uri.Scheme -eq 'http' -and ($uri.Host -eq '127.0.0.1' -or $uri.Host -eq 'localhost'))) { throw ('refused asset URL scheme/host: ' + $u) }; if ($u -match '[\s\x22\x3c\x3e\x7c\x26\x5e\x60]') { throw 'unsafe characters in asset URL' }; if ($r.body -notmatch 'sha256: ([0-9a-f]{64})') { throw 'the release body carries no parseable sha256 line' }; Write-Output ('latest: ' + $tag); Write-Output ('asset: ' + $u); Write-Output ('sha256: ' + $Matches[1])" > "%META%"
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $api=$env:CS_API; $r = Invoke-RestMethod -Uri $api -TimeoutSec 30; $tag = [string]$r.tag_name; if ($tag -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9._-]+)?$') { throw ('unsafe release tag: ' + $tag) }; $a = $null; if ($r.body -match '(?m)^asset:\s*(\S+)') { $wn = $Matches[1]; $a = $r.assets | Where-Object { $_.name -eq $wn } | Select-Object -First 1 }; if (-not $a) { $a = $r.assets | Where-Object { $_.name -like 'CampaignStudio-app-*.zip' } | Select-Object -First 1 }; if (-not $a) { $a = $r.assets | Where-Object { $_.name -like 'CampaignStudio-app-*' } | Select-Object -First 1 }; if (-not $a) { throw 'the latest release carries no CampaignStudio-app-* asset' }; $u = [string]$a.browser_download_url; $uri = $null; if (-not [Uri]::TryCreate($u, [UriKind]::Absolute, [ref]$uri)) { throw 'unparseable asset URL' }; $localTest = ($api -match '^http://(127\.0\.0\.1|localhost)(:[0-9]+)?/'); if ($uri.Scheme -ne 'https' -and -not ($localTest -and $uri.Scheme -eq 'http' -and ($uri.Host -eq '127.0.0.1' -or $uri.Host -eq 'localhost'))) { throw ('refused asset URL scheme/host: ' + $u) }; if ($u -match '[\s\x22\x3c\x3e\x7c\x26\x5e\x60]') { throw 'unsafe characters in asset URL' }; if ($r.body -notmatch 'sha256: ([0-9a-f]{64})') { throw 'the release body carries no parseable sha256 line' }; Write-Output ('latest: ' + $tag); Write-Output ('asset: ' + $u); Write-Output ('sha256: ' + $Matches[1])" > "%META%"
 if errorlevel 1 (
   echo   Could not reach or validate the release list at:
   echo     "%API%"
@@ -154,10 +144,41 @@ echo     latest : %LATEST%
 
 rem -- 4. the explicit gesture: no keystroke, no update --
 choice /C YN /N /M "   Update to %LATEST% now? [Y/N] "
-if errorlevel 2 (
+if not "%ERRORLEVEL%"=="1" (
   echo   Kept current. Run update.cmd again any time.
   goto :ok
 )
+rem ticket 98: next line starts at 7,838 - 0a4174b, full exe, LF ---------
+rem ----------------------------------------------------------------------
+rem ----------------------------------------------------------------------
+rem ----------------------------------------------------------------------
+rem ----------------------------------------------------------------------
+rem ----------------------------------------------------------------------
+rem ---------------------------------------------------------
+if not defined CS_UPDATER_012 goto :bridge_old_updater
+rem ticket 98: next line starts at 8,024 - 0a4174b with CRLF -------------
+rem ------------------------------------------------
+if not defined CS_UPDATER_012 goto :bridge_old_updater
+rem ticket 98: next line starts at 8,209 - 387d110, GitHub payload -------
+rem -----------------------------------------------
+if not defined CS_UPDATER_012 goto :bridge_old_updater
+
+rem -- ticket 98, the one-hop bridge for the updaters that shipped in
+rem       v0.1.1. Neither staged a copy of itself, so their own
+rem       robocopy /MIR replaced them on disk mid-run and cmd.exe went
+rem       on reading THIS file at the byte each had reached - the
+rem       three guard lines above sit exactly there:
+rem         7,838  0a4174b as the full exe of 2026-10-26 shipped it
+rem                (8,671 bytes, LF line endings)
+rem         8,024  the same script with CRLF line endings
+rem         8,209  387d110 as the v0.1.1 GitHub payload shipped it
+rem                (9,063 bytes, CRLF)
+rem       A guard must START at its offset, so rem lines pad the file
+rem       to make it so: an edit ABOVE the last guard means re-padding
+rem       - release/README.md says how, and the structural pin in
+rem       studio/tests/test_update_cmd.py names the offset that moved.
+rem       The new flow never takes the jumps: CS_UPDATER_012 is set on
+rem       line 3, and no shipped script defines it.
 
 rem -- 5. download + hash-verify before anything on the install is
 rem       touched --
@@ -199,6 +220,12 @@ if exist "%BACKUP%" if not defined STAMP_OK (
   goto :after_backup
 )
 if exist "%BACKUP%" rmdir /s /q "%BACKUP%"
+if exist "%BACKUP%" (
+  echo   Could not clear previous backup folder at:
+  echo     "%BACKUP%"
+  echo   Close every Studio window and run update.cmd again. Nothing was changed.
+  goto :fail
+)
 mkdir "%BACKUP%" 2>nul
 echo   Snapshotting the current app files ...
 for %%D in ("studio" "agentic-simulator" "verification" "avtt-integration" "docs") do (
@@ -302,23 +329,14 @@ if %RC% GEQ 8 (
 
 rem -- 8. stamp completion like install.cmd does, clean up, report --
 copy /y "%DEST%\VERSION" "%DEST%\.install-complete" >nul
-rem the backup removal can lose a race with antivirus (seen live: rd
-rem fails once, succeeds seconds later) - retry once, then DISCLOSE
-rem rather than claim a clean state that is not there.
-rmdir /s /q "%BACKUP%" >nul 2>&1
-rem the pause cannot be timeout.exe: it exits at once while stdin is redirected
-if exist "%BACKUP%" (
-  powershell -NoProfile -Command "Start-Sleep -Seconds 5" >nul 2>&1
-  rmdir /s /q "%BACKUP%" >nul 2>&1
-)
-if exist "%BACKUP%" (
-  echo.
-  echo   Note: the safety copy at
+if errorlevel 1 (
+  echo   Could not write completion stamp ^(.install-complete^).
+  echo   Your previous app files are kept in:
   echo     "%BACKUP%"
-  echo   could not be removed just now ^(often antivirus holding it^).
-  echo   It is only a snapshot of the old program files - the next
-  echo   update clears it first thing, or delete the folder by hand.
+  echo   Close every Studio window and run update.cmd again.
+  goto :fail
 )
+call :clear_backup
 echo [%DATE% %TIME%] update complete - %LATEST% >> "%DEST%\install-log.txt"
 echo.
 echo   Updated to %LATEST%. Start Campaign Studio from the desktop
@@ -327,11 +345,25 @@ goto :ok
 
 :ok
 rmdir /s /q "%WORK%" >nul 2>&1
+rem pause BEFORE :drop_self_copy at every exit of the staged copy (the
+rem deleter fires one ping beat later and would delete this script
+rem under a friend still reading - seen live: exit code 1 and "The
+rem system cannot find the path specified." after a GOOD update).
+if not defined STUDIO_NO_BROWSER (
+  echo.
+  echo   Press any key to close.
+  pause >nul
+)
 call :drop_self_copy
 exit /b 0
 
 :fail
 rmdir /s /q "%WORK%" >nul 2>&1
+if not defined STUDIO_NO_BROWSER (
+  echo.
+  echo   Press any key to close.
+  pause >nul
+)
 call :drop_self_copy
 exit /b 1
 
@@ -360,6 +392,7 @@ rem below is one argument; PowerShell joins them into a single command, so
 rem no line may hold a double quote. Any failure is a throw: under Stop that
 rem exits 1, and the && keeps UNPACK_OK unset.
 set "UNPACK_OK="
+if exist "%CS_UNPACK%" rmdir /s /q "%CS_UNPACK%" >nul 2>&1
 powershell -NoProfile -Command ^
   "$ErrorActionPreference='Stop';" ^
   "Add-Type -AssemblyName System.IO.Compression.FileSystem;" ^
@@ -384,3 +417,78 @@ powershell -NoProfile -Command ^
   "} finally {$z.Dispose()}" ^
   && set "UNPACK_OK=1"
 goto :eof
+
+:clear_backup
+rem the backup removal can lose a race with antivirus (seen live: rd
+rem fails once, succeeds seconds later) - retry once, then DISCLOSE
+rem rather than claim a clean state that is not there.
+rmdir /s /q "%BACKUP%" >nul 2>&1
+rem the pause cannot be timeout.exe: it exits at once while stdin is redirected
+if exist "%BACKUP%" (
+  powershell -NoProfile -Command "Start-Sleep -Seconds 5" >nul 2>&1
+  rmdir /s /q "%BACKUP%" >nul 2>&1
+)
+if exist "%BACKUP%" (
+  echo.
+  echo   Note: the safety copy at
+  echo     "%BACKUP%"
+  echo   could not be removed just now ^(often antivirus holding it^).
+  echo   It is only a snapshot of the old program files - the next
+  echo   update clears it first thing, or delete the folder by hand.
+)
+goto :eof
+
+:bridge_old_updater
+rem Ticket 98 bridge for the two shipped v0.1.1 updaters (0a4174b and
+rem 387d110), which ran robocopy /MIR from the install dir and resumed
+rem inside this new file at CRLF offsets 8,024 / 8,209. Runs with their
+rem variables (DEST, BACKUP, ZIP, UNPACK, META, LATEST) and ERRORLEVEL
+rem still holding robocopy's exit code. Captures RC BEFORE logging so
+rem echo never clobbers ERRORLEVEL (the ticket 74 fix).
+set "RC=%ERRORLEVEL%"
+echo [%DATE% %TIME%] update robocopy exit %RC% ^(target %LATEST%^) >> "%DEST%\install-log.txt"
+if %RC% GEQ 8 (
+  echo   The swap did not finish cleanly ^(robocopy exit %RC%^).
+  echo   Your previous app files are kept in:
+  echo     "%BACKUP%"
+  echo   Close every Studio window and run update.cmd again - a clean
+  echo   run keeps the backup and swaps again.
+  del "%ZIP%" >nul 2>&1
+  rmdir /s /q "%UNPACK%" >nul 2>&1
+  del "%META%" >nul 2>&1
+  if not defined STUDIO_NO_BROWSER (
+    echo.
+    echo   Press any key to close.
+    pause >nul
+  )
+  exit /b 1
+)
+copy /y "%DEST%\VERSION" "%DEST%\.install-complete" >nul
+if errorlevel 1 (
+  echo   Could not write completion stamp ^(.install-complete^).
+  echo   Your previous app files are kept in:
+  echo     "%BACKUP%"
+  del "%ZIP%" >nul 2>&1
+  rmdir /s /q "%UNPACK%" >nul 2>&1
+  del "%META%" >nul 2>&1
+  if not defined STUDIO_NO_BROWSER (
+    echo.
+    echo   Press any key to close.
+    pause >nul
+  )
+  exit /b 1
+)
+call :clear_backup
+del "%ZIP%" >nul 2>&1
+rmdir /s /q "%UNPACK%" >nul 2>&1
+del "%META%" >nul 2>&1
+echo [%DATE% %TIME%] update complete - %LATEST% >> "%DEST%\install-log.txt"
+echo.
+echo   Updated to %LATEST%. Start Campaign Studio from the desktop
+echo   shortcut - your campaigns and key were never touched.
+if not defined STUDIO_NO_BROWSER (
+  echo.
+  echo   Press any key to close.
+  pause >nul
+)
+exit /b 0
