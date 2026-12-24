@@ -22,13 +22,15 @@ change — never let them drift.
   status — including unhandled exceptions (a catch-all handler maps them to
   `{"error": "internal error: <type>"}`, 500).
 - Jobs (D5): long work returns `{"job_id": "..."}` with status 202.
-  `GET /api/jobs/{id}` → `{"id","kind","campaign","status":"queued|running|
+  `GET /api/jobs/{id}[?campaign=<name>]` → `{"id","kind","campaign","status":"queued|running|
   done|error|cancelled","log_tail":[str,...],"result":object|null,
   "error":str|null,"started":ts}` — plus `"position": N` while the job sits
-  in a campaign queue. UI polls ~1 s and gives up after 31 minutes (the job
-  itself may still be running server-side). The jobs dict is in-process:
-  finished records beyond the newest ~200 are dropped, and a finished job
-  keeps only its log tail.
+  in a campaign queue. Passing `?campaign=<name>` (ticket 94) refuses with
+  `409` if the job belongs to a different campaign (canonical-name check;
+  omitting `campaign` preserves the unscoped read). UI polls ~1 s and gives
+  up after 31 minutes (the job itself may still be running server-side).
+  The jobs dict is in-process: finished records beyond the newest ~200 are
+  dropped, and a finished job keeps only its log tail.
 - Campaign job queue (ticket 02): a mutating job submitted while the
   campaign already has one queued/running answers 202 with
   `{"job_id", "queued": true, "queue_position": N}` (N = how many jobs must
@@ -43,8 +45,10 @@ change — never let them drift.
   the newest finished (done/error/cancelled) job per kind (ticket 41; the
   Maps tab renders a failed map job as a persistent section error from it,
   cleared when a later run of that kind finishes; same in-process lifetime
-  as every job record); `POST /api/jobs/{id}/cancel`
-  dequeues a QUEUED job → 200 with the record (status `cancelled`); a
+  as every job record); `POST /api/jobs/{id}/cancel[?campaign=<name>]`
+  dequeues a QUEUED job → 200 with the record (status `cancelled`); if
+  `campaign` is given and does not match the job's campaign, refuses `409`
+  before dequeuing (ticket 94); a
   running/finished job is `409 {"error": "job ... is not queued — ..."}`,
   an unknown id 404.
 - Auto-accept (ticket 02): `POST .../lore/entries`,
@@ -211,7 +215,11 @@ shapes in this document true.
   the error text (D7).
 - Files: `GET /campaign-file/{name}/{path}` — StaticFiles mount on the
   campaigns root (`campaign-data/campaigns/`),
-  read-only intent, 404 outside the campaign tree.
+  read-only intent, 404 outside the campaign tree. Blocks internal dot-dirs
+  (`.git`, `.studio-transactions`, `.studio-jobs`, `.locks`, `.obsidian`),
+  `llm.env*`, `sessions/` at any depth, and `simulation/knowledge.yaml`
+  (ticket 71, ticket 94), and serves with a sandboxed CSP (`nosniff`;
+  `Content-Disposition: attachment` for HTML/JS).
 
 ### World generation (G, M1)
 - `POST /api/campaign/{name}/world` `{"seed": str, "force"?: bool}` → job.

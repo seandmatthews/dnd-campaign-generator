@@ -667,6 +667,42 @@ def test_campaign_file_blocks_internal_paths(client, tmp_spine_root):
         assert r.status_code == 404, (path, r.status_code)
 
 
+def test_campaign_file_blocks_sessions_and_knowledge(client, tmp_spine_root):
+    """Ticket 94: /campaign-file also denies the session store and the
+    knowledge record (ticket 71 named both; nothing legitimate reads either
+    here — the UI's fileUrl() only asks for maps, world/map.svg, and
+    lore/prep pages) — at any depth, any case, and the Windows trailing-dot
+    forms, while sibling files in the same directories still serve."""
+    (tmp_spine_root / "sessions" / "leak").mkdir(parents=True, exist_ok=True)
+    (tmp_spine_root / "sessions" / "leak" / "notes.md").write_text(
+        "dm only\n", encoding="utf-8")
+    camp = tmp_spine_root / "testvale"
+    (camp / "sessions" / "s1").mkdir(parents=True, exist_ok=True)
+    (camp / "sessions" / "s1" / "session.yaml").write_text(
+        "notes: dm only\n", encoding="utf-8")
+    (camp / "simulation").mkdir(parents=True, exist_ok=True)
+    (camp / "simulation" / "knowledge.yaml").write_text(
+        "restricted: true\n", encoding="utf-8")
+    (camp / "simulation" / "state.yaml").write_text(
+        "meta: {}\n", encoding="utf-8")
+    (camp / "lore" / "prep").mkdir(parents=True, exist_ok=True)
+    (camp / "lore" / "prep" / "2026-12-20-next-session.md").write_text(
+        "# prep\n", encoding="utf-8")
+    for path in ("/campaign-file/sessions/leak/notes.md",
+                 "/campaign-file/testvale/sessions/s1/session.yaml",
+                 "/campaign-file/testvale/Sessions/s1/session.yaml",
+                 "/campaign-file/testvale/simulation/knowledge.yaml",
+                 "/campaign-file/testvale/Simulation/KNOWLEDGE.yaml",
+                 "/campaign-file/testvale/simulation/knowledge.yaml."):
+        r = client.get(path)
+        assert r.status_code == 404, (path, r.status_code)
+    for path in ("/campaign-file/testvale/simulation/state.yaml",
+                 "/campaign-file/testvale/lore/prep/"
+                 "2026-12-20-next-session.md"):
+        r = client.get(path)
+        assert r.status_code == 200, (path, r.status_code)
+
+
 def test_host_testserver_and_extra_hosts_origin(client, monkeypatch):
     """testserver is refused when STUDIO_ALLOW_TESTSERVER is unset;
     STUDIO_EXTRA_HOSTS and port-80 origins pass _same_origin()."""

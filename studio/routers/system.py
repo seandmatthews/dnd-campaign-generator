@@ -17,6 +17,7 @@ import doctor
 import engines
 import job_history
 import jobs
+import spine
 from routers.common import require_campaign
 
 router = APIRouter()
@@ -114,19 +115,50 @@ def get_doctor(quick: bool = False):
         return rep
 
 
+def _campaign_scope_409(job: dict, campaign: str) -> HTTPException:
+    """The optional `campaign` scope on the job routes (ticket 94): a client
+    that names a campaign must name the job's own — a mismatch is a stale
+    client acting across the campaign switcher (the render side of that seam
+    is ticket 85). 409, not 404: the poll path already reads 404 as "a
+    restart wiped the registry — the spend is lost" (ticket 63), which a
+    mismatch is not. The scope is a client-state safety belt, not access
+    control: the studio is a single-user localhost app, and an unnamed
+    campaign still answers as before."""
+    own = job.get("campaign") or "no campaign"
+    return HTTPException(
+        status_code=409,
+        detail=f"job {job['id']} belongs to campaign {own}, not "
+               f"{spine.canonical_name(campaign)}")
+
+
+def _check_campaign_scope(job: dict, campaign: str | None) -> None:
+    """Refuse with 409 when `campaign` is given and the job is filed
+    elsewhere; jobs carry their canonical campaign from submit time
+    (jobs.submit/submit_queued), so the comparison is one dict read."""
+    if campaign and job.get("campaign") != spine.canonical_name(campaign):
+        raise _campaign_scope_409(job, campaign)
+
+
 @router.get("/api/jobs/{job_id}")
-def job_status(job_id: str):
+def job_status(job_id: str, campaign: str | None = None):
     job = jobs.get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"unknown job: {job_id}")
+    _check_campaign_scope(job, campaign)
     return job
 
 
 @router.post("/api/jobs/{job_id}/cancel")
-def cancel_job(job_id: str):
+def cancel_job(job_id: str, campaign: str | None = None):
     """Cancel a QUEUED job (ticket 02): dequeue it, mark it cancelled. A
     job that already started (or finished) cannot be cancelled — 409, the
-    campaign's worker is already running it."""
+    campaign's worker is already running it. The optional `campaign` scope
+    (ticket 94) is checked BEFORE anything is dequeued, so a mismatched
+    cancel never touches the job."""
+    job = jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"unknown job: {job_id}")
+    _check_campaign_scope(job, campaign)
     outcome = jobs.cancel(job_id)
     if outcome == "unknown":
         raise HTTPException(status_code=404, detail=f"unknown job: {job_id}")
