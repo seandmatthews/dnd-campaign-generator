@@ -53,15 +53,26 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install test dependencies (pinned)
-        # studio/requirements.txt is the source of truth for the pinned
-        # runtime versions the maintainer tests against (see pyproject.toml) —
-        # a floating install could go red on upstream drift or green on a
-        # combination never tested locally. pytest + httpx match the uv.lock
-        # dev group (keep in sync when the lock moves).
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r studio/requirements.txt httpx==0.28.1 pytest==9.1.1
+      # The same pinning rule as checkout above (ticket 67): a commit SHA,
+      # not the movable major tag. python-version sets UV_PYTHON, so the
+      # venv `uv sync` builds below uses this matrix leg's interpreter —
+      # the one setup-python put on PATH — not whatever uv would find or
+      # download on its own.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Check the lock against pyproject.toml
+        # Lock drift — a dependency edited without re-locking — is a red
+        # build here, not a local `uv run` surprise later.
+        run: uv lock --check
+
+      - name: Install dependencies (from the lock)
+        # uv.lock is the one pinned truth for what CI runs on; the by-hand
+        # pip install this replaces tested a drifting set (ticket 90: a
+        # fresh install pulled pydantic 2.14.4 where the lock says
+        # 2.13.5). The dev group rides in the lock — pytest, httpx, ruff.
+        run: uv sync --locked
 
       - name: Install browser-E2E dependencies (ticket 36)
         # The first-DM Playwright suite boots its own studio + stub LLM
@@ -76,9 +87,9 @@ jobs:
           npx playwright install chromium
 
       - name: "Lint (runtime-crash class: syntax errors, undefined names)"
-        run: |
-          pip install ruff==0.16.9
-          ruff check agentic-simulator/src agentic-simulator/tests studio dnd-mapping/src verification/check.py release/build_release.py setup-tools.py run-tests.py
+        # The dev group's exact ruff (pyproject.toml): CI and every
+        # uv-synced checkout lint with the same version.
+        run: uv run --locked ruff check agentic-simulator/src agentic-simulator/tests studio dnd-mapping/src verification/check.py release/build_release.py setup-tools.py run-tests.py
 
       - name: Fast tier
-        run: python run-tests.py
+        run: uv run --locked python run-tests.py

@@ -29,16 +29,18 @@ merge obey.
 
 ## Running the tests
 
-    python run-tests.py          # fast tier — seconds
-    python run-tests.py --all    # + integration tier — minutes
+    python run-tests.py          # fast tier — about 10 minutes
+    python run-tests.py --all    # + integration tier — minutes more
 
 **Fast tier:** the studio pytest suite with every engine faked, the
 agentic-simulator pytest suite, the verification ladder, the FMG
 importer on synthetic fixtures, the two dnd-mapping direct-run scripts,
 and the plain-node JS harness suites (auto-skipped with a note when
-node is absent). Stdlib-only runner; every engine invocation is
-list-form args with cwd set — nothing ever goes through a shell
-(a rule kept from when the repo path contained `&`).
+node is absent). Minutes, not seconds — the whole run measured about
+9–10 minutes on the maintainer's machine (2026-12-20): the studio suite
+alone about 5.5, the browser E2E about 3.5. Stdlib-only runner; every
+engine invocation is list-form args with cwd set — nothing ever goes
+through a shell (a rule kept from when the repo path contained `&`).
 
 **Integration tier:** real engine CLIs, real bytes, temp dirs
 (`studio/tests` marked `integration`; pytest.ini excludes it by
@@ -58,15 +60,17 @@ Traps and per-project notes:
   studio (`STUDIO_PORT=8766` to avoid a running instance), do the thing,
   look at it. Python edits need a server restart to take effect —
   static JS reloads, Python does not.
-- Lint: `ruff check agentic-simulator/src agentic-simulator/tests studio
-  dnd-mapping/src verification/check.py release/build_release.py
-  setup-tools.py run-tests.py` — the same targets CI enforces (CI pins its
-  ruff; a different local ruff can report a different set).
+- Lint: `uv run ruff check agentic-simulator/src agentic-simulator/tests
+  studio dnd-mapping/src verification/check.py release/build_release.py
+  setup-tools.py run-tests.py` — the same targets CI enforces, run
+  through uv so the linter is the lock's pinned ruff (a different local
+  ruff can report a different set).
 - CI (`.github/workflows/ci.yml`) runs the fast tier on ubuntu +
-  windows, py3.10 + 3.11, pinned installs — on every lane's push, not only
-  main (ticket 90), with a newer push cancelling the superseded run. The
-  Windows leg is not optional: this is a Windows-first app (junctions,
-  MAX_PATH handling, WinError-32 log rotation are all Windows code paths),
+  windows, py3.10 + 3.11, installs from uv.lock — on every lane's push,
+  not only main (ticket 90), with a newer push cancelling the superseded
+  run. The Windows leg is not optional: this is a Windows-first app
+  (junctions, MAX_PATH handling, WinError-32 log rotation are all Windows
+  code paths),
   and the `update.cmd` end-to-end legs run ONLY there — they skip
   everywhere else. A red Windows leg is the updater failing, not noise.
 

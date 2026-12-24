@@ -30,3 +30,18 @@ session as a confusing pre-existing process.
 - Kill the tree (Git Bash): `taskkill //F //T //PID <pid>` — `//T` so child
   processes (engine subprocesses, reload workers) die with it
 - Verify before signing off: re-run the netstat check — the ports must be free.
+
+## A session that pushed ends with the `ci` run green
+
+Before ending, confirm the `ci` run for the pushed SHA is green on all
+four legs (ubuntu + windows, py3.10 + 3.11): `main` was red on every
+push from 2026-10-27 to 2026-12-20 — 19 pushes — and nothing noticed.
+`gh` is not installed; the public API answers unauthenticated:
+
+    curl -s "https://api.github.com/repos/seandmatthews/dnd-campaign-generator/actions/runs?per_page=10"
+
+Match `head_sha` against the pushed SHA; `status` / `conclusion` give
+the verdict, `.../actions/runs/<id>/jobs` the per-leg results. And lint
+before pushing, the way CI does it: `uv run ruff check` on the targets
+WORKFLOW.md names — through uv, so the linter is the lock's pinned ruff,
+the same version CI uses.
