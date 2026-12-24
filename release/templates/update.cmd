@@ -13,15 +13,19 @@ rem keeps the current tree and says so plainly. launch.cmd NEVER calls
 rem this - updating is a gesture the DM chooses.
 rem
 rem The native-tool chain, so a friend needs nothing installed:
-rem   powershell (always present)  - query the release, parse it
+rem   powershell (always present)  - query the release, parse it; unpack
+rem                                  the payload with .NET (7a); waits
 rem   curl.exe (Windows 10 1803+)  - download the payload
 rem   certutil (always present)    - SHA256 the download
-rem   Expand-Archive via powershell- unpack (the payload is a ZIP)
 rem   robocopy (always present)    - snapshot + swap
+rem   ping (always present)        - the one-second beat before the
+rem                                  detached removal of the staging copy
 rem UPDATE_API_BASE overrides the releases/latest URL - test seam only.
 
 rem -- 0. stage a copy in TEMP and transfer control without `call` so
-rem       robocopy /MIR never overwrites the script cmd.exe is reading --
+rem       robocopy /MIR never overwrites the script cmd.exe is reading.
+rem       That copy is what lets this script survive its own swap; it is
+rem       removed again on every exit path (:drop_self_copy, ticket 93) --
 if defined CS_UPDATE_STAGED goto :staged
 set "CS_UPDATE_STAGED=1"
 set "CS_SELF_DIR=%TEMP%\cs-update-self-%RANDOM%-%RANDOM%"
@@ -29,6 +33,10 @@ mkdir "%CS_SELF_DIR%" 2>nul
 copy /y "%~f0" "%CS_SELF_DIR%\update.cmd" >nul
 if errorlevel 1 (
   echo   Could not stage updater copy in "%TEMP%". Nothing was changed.
+  rem THIS copy still executes from the install, not from the folder it
+  rem just made, so the removal can be synchronous here. Every exit below
+  rem runs FROM the folder and must detach first - :drop_self_copy.
+  rmdir /s /q "%CS_SELF_DIR%" >nul 2>&1
   exit /b 1
 )
 "%CS_SELF_DIR%\update.cmd" %*
@@ -44,6 +52,7 @@ set "WORK=%TEMP%\cs-update-work-%RANDOM%-%RANDOM%"
 mkdir "%WORK%" 2>nul
 if not exist "%WORK%" (
   echo   Could not create temporary staging dir in "%TEMP%". Nothing was changed.
+  call :drop_self_copy
   exit /b 1
 )
 set "ZIP=%WORK%\cs-update-app.zip"
@@ -318,11 +327,31 @@ goto :ok
 
 :ok
 rmdir /s /q "%WORK%" >nul 2>&1
+call :drop_self_copy
 exit /b 0
 
 :fail
 rmdir /s /q "%WORK%" >nul 2>&1
+call :drop_self_copy
 exit /b 1
+
+rem -- 93. remove the staging copy's folder (:ok, :fail and the work-dir
+rem       refusal above all run it). This script IS the copy inside that
+rem       folder, so the removal cannot be synchronous: a batch that
+rem       deleted the folder it is executing from could not read its next
+rem       line - exit /b, and the exit code with it, would never run. So
+rem       each exit first detaches a one-shot deleter: it waits one ping
+rem       beat for this script to finish reading and exit, then removes
+rem       the folder. The doubled percents hand the child the variable
+rem       NAME unexpanded - the child expands it from its own environment,
+rem       so a hostile character in TEMP (an & from the username) cannot
+rem       split this command line. If the beat were ever too short, one
+rem       folder would survive that run - the pre-93 behavior - instead
+rem       of the exit code being truncated.
+:drop_self_copy
+if not defined CS_SELF_DIR goto :eof
+start "" /b cmd /c "ping -n 2 127.0.0.1 >nul 2>&1 & rmdir /s /q "%%CS_SELF_DIR%%" >nul 2>&1"
+goto :eof
 
 :unpack_payload
 rem Extracts every entry of the CS_ZIP file into the CS_UNPACK folder and

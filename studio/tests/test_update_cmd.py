@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -529,3 +530,115 @@ def test_a_refused_archive_entry_stops_the_update(tmp_path, release_server):
         assert "Updated to" not in r.stdout, bad + "\n" + r.stdout
         assert "Nothing was changed" in r.stdout, bad + "\n" + r.stdout
         _assert_install_untouched(install)
+
+
+# ---------------- ticket 93: the staging copy is removed again ----------------
+
+def _scratch_temp(tmp_path, monkeypatch):
+    """A disposable TEMP for update.cmd's staging, so these pins cannot be
+    polluted by (or pollute) the developer's real TEMP - the updater used
+    to leave one cs-update-self-* folder per run there (ticket 93)."""
+    scratch = tmp_path / "temp"
+    scratch.mkdir()
+    monkeypatch.setenv("TEMP", str(scratch))
+    monkeypatch.setenv("TMP", str(scratch))
+    return scratch
+
+
+def _wait_for_self_copy_gone(scratch, timeout=15.0):
+    """The drop is detached (the running copy cannot synchronously delete
+    the folder it executes from - see the template's :drop_self_copy), so
+    poll briefly for the delete to land, bounded."""
+    deadline = time.monotonic() + timeout
+    leftover = sorted(p.name for p in scratch.glob("cs-update-self-*"))
+    while leftover and time.monotonic() < deadline:
+        time.sleep(0.25)
+        leftover = sorted(p.name for p in scratch.glob("cs-update-self-*"))
+    assert not leftover, \
+        f"cs-update-self-* folders survived in {scratch}: {leftover}"
+
+
+def test_the_self_copy_drop_is_detached():
+    """Text shape of the ticket 93 mechanism. Every exit of the STAGED copy
+    drops its folder, and it must be detached: a batch that deleted the
+    folder it is executing from could not read its next line, so exit /b -
+    the exit code with it - would never run. Only the staging failure
+    deletes synchronously: THAT copy still executes from the install, not
+    from the folder it just made."""
+    text = UPDATE_CMD.read_text(encoding="utf-8")
+    assert text.count("call :drop_self_copy") == 3, \
+        "the staged copy's exits (work-dir refusal, ok, fail) all drop it"
+    staging_fail = text[text.index("Could not stage updater copy"):]
+    before_exit = staging_fail[:staging_fail.index("exit /b 1")]
+    assert 'rmdir /s /q "%CS_SELF_DIR%"' in before_exit, \
+        "the staging failure cleans its own (not executing) folder"
+    drop_start = text.index("\n:drop_self_copy")
+    drop = text[drop_start:text.index("\n:unpack_payload", drop_start)]
+    assert 'start "" /b cmd /c' in drop, \
+        "the drop from the running copy is detached, never synchronous"
+    assert "%%CS_SELF_DIR%%" in drop, \
+        "the child expands the path itself, so a hostile TEMP cannot " \
+        "split this command line"
+
+
+def test_a_successful_update_leaves_no_self_copy_in_temp(
+        tmp_path, release_server, monkeypatch):
+    """update.cmd stages itself into %TEMP%\\cs-update-self-* to survive
+    its own /MIR swap (ticket 74) and used to never remove the folder -
+    ticket 89's notes: 82 left behind by one day of suite runs. The
+    success path must leave none."""
+    scratch = _scratch_temp(tmp_path, monkeypatch)
+    install = tmp_path / "installed"
+    make_install(install, "v0.1.0")
+    _serve(release_server, make_payload(NEW_STAMP, "v0.1.1"))
+    r = run_update(install, release_server)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Updated to v0.1.1" in r.stdout, r.stdout
+    assert (install / "studio" / "server.py").read_text() == "new app code\n"
+    _wait_for_self_copy_gone(scratch)
+
+
+def test_a_refusal_leaves_no_self_copy_in_temp(
+        tmp_path, release_server, monkeypatch):
+    """Refusals before the swap reach the same :fail exit the successes
+    pass - the folder must go there too. Two shapes: an unreachable
+    release list (refuses before the keystroke) and a hash mismatch
+    (refuses after the download)."""
+    scratch = _scratch_temp(tmp_path, monkeypatch)
+    install = tmp_path / "installed"
+    make_install(install, "v0.1.0")
+    r = run_update(install, release_server,
+                   api_base="http://127.0.0.1:9/releases/latest")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "Nothing was changed" in r.stdout, r.stdout
+    assert "Could not stage updater copy" not in r.stdout, r.stdout
+    _assert_install_untouched(install)
+    _serve(release_server, make_payload(NEW_STAMP, "v0.1.1"))
+    release_server["bad_hash"] = True
+    r = run_update(install, release_server)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "does not match" in r.stdout, r.stdout
+    _assert_install_untouched(install)
+    _wait_for_self_copy_gone(scratch)
+
+
+def test_the_partial_recovery_path_leaves_no_self_copy_in_temp(
+        tmp_path, release_server, monkeypatch):
+    """The recovery leg of ticket 74's test as its own pin: VERSION
+    already at latest, .install-complete missing, a kept .update-backup.
+    The run says 'Keeping existing backup', repairs the app - and leaves
+    no staging copy behind."""
+    scratch = _scratch_temp(tmp_path, monkeypatch)
+    install = tmp_path / "installed"
+    make_install(install, "v0.1.1", stamp=NEW_STAMP)
+    (install / ".install-complete").unlink()
+    (install / "studio" / "server.py").write_text("half-broken\n")
+    (install / ".update-backup" / "studio").mkdir(parents=True)
+    (install / ".update-backup" / "studio" / "sentinel.txt").write_text(
+        "clean-old-backup\n")
+    _serve(release_server, make_payload(NEW_STAMP, "v0.1.1"))
+    r = run_update(install, release_server)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "Keeping existing backup" in r.stdout, r.stdout
+    assert (install / "studio" / "server.py").read_text() == "new app code\n"
+    _wait_for_self_copy_gone(scratch)
