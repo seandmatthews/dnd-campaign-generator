@@ -1,6 +1,6 @@
 """A vendored, stdlib-only port of the Atlas .uvtt importer the seam
 targets — reduced from the companion's faithful port (dcg-avtt-integration
-v0.2.0, ``src/avtt/uvtt.py`` + ``src/avtt/scene.py``, themselves ports of
+v0.6.0, ``src/avtt/uvtt.py`` + ``src/avtt/scene.py``, themselves ports of
 Atlas's ``parseUvtt.ts`` + ``uvttToScene.ts`` + ``uvttClip.ts``). Vendored
 here rather than imported because the companion tree is a nested git repo
 that worktrees and fresh clones do not carry — the consumer-contract test
@@ -38,7 +38,7 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-# Pinned constants (their home modules at the companion's v0.2.0 tag)
+# Pinned constants (their home modules at the companion's v0.6.0 tag)
 SIDE_TOLERANCE_PX = 2       # uvttToScene.ts: exporters round each side to whole pixels
 CELL_PIXELS_LIMIT = 10      # uvttTypes.ts UVTT_LIMITS.cellPixels
 MAP_CELLS_LIMIT = 4_096     # UVTT_LIMITS.mapCells

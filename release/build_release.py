@@ -83,16 +83,17 @@ NODE_VERSION = "v24.22.1"
 # 07 discipline; design doc §4). The stamp records the tag + its
 # ATLAS_PIN so an installed copy can say what it carries.
 COMPANION_REPO = "https://github.com/seandmatthews/dcg-avtt-integration.git"
-COMPANION_TAG = "v0.2.0"  # the 0.7.1 Atlas pin bump (companion ticket 08) —
-# v0.1.0 pinned Atlas 0.6.0 and would warn + _inbox-degrade on the table
-# machine's 0.7.1 vaults; ticket 53's lean was always to follow this bump
-# The tag's COMMIT, resolved 2026-10-25 with `git ls-remote` (ticket 67):
+COMPANION_TAG = "v0.6.0"  # the 0.24.0 Atlas pin bump (companion ticket 25),
+# with the fix for the piped scenes publish that crashed under the studio's
+# own spawn (companion ticket 24). A bundle whose companion pins an older
+# Atlas than the table runs warns and _inbox-degrades (ticket 133).
+# The tag's COMMIT, resolved 2026-12-23 with `git ls-remote` (ticket 67):
 # "tags are immutable" was wrong — a tag is a movable pointer server-side,
 # so the pin is the commit SHA and the tag rides beside it for humans.
 # The build cache must sit at the SHA and every fresh clone verifies
 # against it; a moved tag fails the build instead of silently shipping a
 # different companion.
-COMPANION_REV = "2669dd233ad434e2c7c5dadc133ac9b1e1838ef2"  # tag v0.2.0
+COMPANION_REV = "f5d21eb15d325bd9410165b9772eed60840fc015"  # tag v0.6.0
 COMPANION_CACHE = CACHE / "avtt-integration"
 # Download pins (ticket 67): SHA256 of the exact bytes each cached
 # artifact must carry, verified before the cache is reused and after
