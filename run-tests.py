@@ -44,12 +44,11 @@ INTEGRATION = ("integration",
                [sys.executable, "-m", "pytest", "studio/tests",
                 "-m", "integration", "-q"])
 
-# What the integration tier needs that git does not carry (campaign-data/
-# and tools/ are gitignored): without these it error-spams instead of
-# skipping.
+# What the integration tier needs that git does not carry (tools/ is
+# gitignored; the campaign files it used to list are gone — the tier builds
+# its own throwaway data root from tracked fixtures, ticket 91): without
+# these it error-spams instead of skipping.
 INTEGRATION_NEEDS = [
-    ROOT / "campaign-data" / "campaigns" / "ruravaqan" / "simulation"
-    / "state.yaml",
     ROOT / "dnd-mapping" / "tools" / "Fantasy-Map-Generator",
     ROOT / "dnd-mapping" / "tools" / "settlemaker" / "dist" / "index.js",
 ]
