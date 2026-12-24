@@ -404,7 +404,7 @@ function newPage(tabNames) {
   const doc = new Document();
   const header = new El('header', { class: 'app-header' });
   doc.body.appendChild(header);
-  const bar = new El('nav', { class: 'tab-bar' });
+  const bar = new El('nav', { class: 'tab-bar', id: 'tab-bar' });
   (tabNames || ['maps', 'world', 'sim', 'review', 'sessions', 'knowledge'])
     .forEach((t) => {
       const b = new El('button', { class: 'tab', 'data-tab': t });

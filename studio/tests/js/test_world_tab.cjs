@@ -335,6 +335,74 @@ async function main() {
       'the publisher stdout renders verbatim');
     return null;
   });
+
+  // ---- the name helper's Count bounds (ticket 96, pinning what ticket 86
+  // landed unpinned — its Problem item cited this input as world.js:496):
+  // the input's max mirrors the server's NAME_COUNT_MAX (routers/lore.py)
+  // the way the maps steering fields mirror _OPTION_RANGES, and the submit
+  // floors and clamps before POSTing — "7.5" and 9999 must never reach the
+  // server (it 422s above 30; pydantic refuses the float).
+
+  function nameHelperCard(sec) {
+    return sec.querySelectorAll('.panel-card').find((c) =>
+      /Name helper/.test(c.querySelector('.panel-title')?.textContent || ''));
+  }
+
+  function clickModalAct(act) {
+    // confirmRun listens on the overlay and reads ev.target — and minidom
+    // does not bubble clicks, so the event must be fired on the overlay
+    // with the button as its target (same as test_copy_claims.cjs)
+    const btn = document.querySelector(`[data-act="${act}"]`);
+    assert.ok(btn, `the modal has a ${act} button`);
+    btn.closest('.modal-overlay').fire('click', { target: btn });
+  }
+
+  async function submitNameCount(countValue) {
+    resetFetch([{ method: 'POST', match: (u) => /\/lore\/name$/.test(u),
+      reply: () => ({ names: ['Kestra'] }) }]);
+    const sec = await renderWorld();
+    const card = nameHelperCard(sec);
+    const form = card.querySelector('form');
+    card.querySelector('.culture-input').value = 'Shadian';
+    card.querySelector('.count-input').value = countValue;
+    form.fire('submit');
+    await flush();
+    clickModalAct('confirm');
+    await flush();
+    return log.filter((e) => e.method === 'POST' && /\/lore\/name$/.test(e.url));
+  }
+
+  await ok('the name-helper Count input carries min/max/step, max mirroring the server', async () => {
+    resetFetch();
+    const sec = await renderWorld();
+    const inp = nameHelperCard(sec).querySelector('.count-input');
+    assert.strictEqual(inp.getAttribute('min'), '1');
+    assert.strictEqual(inp.getAttribute('max'), '30',
+      'max mirrors NAME_COUNT_MAX (routers/lore.py), not the old 50');
+    assert.strictEqual(inp.getAttribute('step'), '1');
+    return null;
+  });
+
+  await ok('an out-of-range count is clamped before the POST (30, not 9999)', async () => {
+    const posts = await submitNameCount('9999');
+    assert.strictEqual(posts.length, 1, 'exactly one name POST');
+    assert.strictEqual(posts[0].body.count, 30);
+    return null;
+  });
+
+  await ok('a fractional count is floored before the POST (7, not 7.5)', async () => {
+    const posts = await submitNameCount('7.5');
+    assert.strictEqual(posts.length, 1, 'exactly one name POST');
+    assert.strictEqual(posts[0].body.count, 7);
+    return null;
+  });
+
+  await ok('a non-numeric count falls back to the default 8', async () => {
+    const posts = await submitNameCount('not-a-number');
+    assert.strictEqual(posts.length, 1, 'exactly one name POST');
+    assert.strictEqual(posts[0].body.count, 8);
+    return null;
+  });
 }
 
 main().then(() => {
