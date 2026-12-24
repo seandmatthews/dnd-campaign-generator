@@ -5,8 +5,12 @@ The server rewrites every HTTPException/RequestValidationError body to
 here is the whole story.
 """
 
+import asyncio
 import contextlib
+import functools
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
@@ -246,6 +250,65 @@ def pending_proposal_409(name: str, pending: dict, what: str) -> HTTPException:
         detail += (". Another job is also running and finishes first:"
                    + line)
     return HTTPException(status_code=409, detail=detail)
+
+
+# The dedicated pool for the in-request LLM passes (ticket 97): the two
+# synchronous LLM routes (POST .../lore/name, POST .../world-options) run a
+# minutes-long llm_client.complete() inside the HTTP request, and FastAPI
+# drives sync `def` routes on the default anyio worker threadpool — one
+# in-flight completion pinned a worker thread for up to the provider
+# timeout and every quick route behind it (job polls, page loads, the log
+# tail) stalled. Both routes are `async def` now and await
+# run_llm_off_pool(...): the completion runs on THIS bounded pool and the
+# default worker threadpool never sees it.
+#
+# The pool is bounded and refuses when full — the next request past
+# LLM_EXEC_WORKERS concurrent completions gets LLMBusy (its route maps
+# that to the documented 503) instead of queueing silently: an unbounded
+# queue would hold the HTTP request past the browser's patience anyway,
+# and a busy answer the DM can act on beats a hang.
+LLM_EXEC_WORKERS = 2
+_LLM_POOL = ThreadPoolExecutor(max_workers=LLM_EXEC_WORKERS,
+                               thread_name_prefix="llm")
+_LLM_SLOTS = threading.BoundedSemaphore(LLM_EXEC_WORKERS)
+
+LLM_POOL_BUSY_DETAIL = (
+    "every LLM request slot is busy — another name or world-options "
+    "suggestion is still running (a slow provider can take minutes); "
+    "retry when it finishes. Nothing was spent.")
+
+
+class LLMBusy(RuntimeError):
+    """Every slot on the dedicated LLM pool is busy — the request is
+    refused, not queued (the route maps this to its documented 503)."""
+
+
+async def run_llm_off_pool(fn, *args, **kwargs):
+    """Await fn(*args, **kwargs) on the dedicated bounded LLM pool —
+    never on the default worker threadpool the sync routes share.
+
+    fn runs WHOLE on a pool thread: thread-local state belongs inside it,
+    not in the route body (llm_client's per-thread budget — the begin_run()
+    reset must happen on the same thread that meters the complete() call).
+
+    Raises LLMBusy when every pool slot is already busy, so the caller is
+    refused immediately with a readable message instead of blocking."""
+    if not _LLM_SLOTS.acquire(blocking=False):
+        raise LLMBusy(LLM_POOL_BUSY_DETAIL)
+    call = functools.partial(fn, *args, **kwargs)
+
+    def _run():
+        try:
+            return call()
+        finally:
+            _LLM_SLOTS.release()
+
+    try:
+        fut = asyncio.get_running_loop().run_in_executor(_LLM_POOL, _run)
+    except BaseException:
+        _LLM_SLOTS.release()
+        raise
+    return await fut
 
 
 @contextlib.contextmanager

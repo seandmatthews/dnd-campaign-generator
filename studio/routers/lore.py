@@ -9,7 +9,10 @@ constrained to an already-existing [A-Za-z0-9._-] filename. Generation is
 fed or refused (guardrail 4): POST entries 422s without world/geography.yaml
 and otherwise runs as a job (the LLM call takes a minute), staging pending
 entries and attaching advisory findings; POST name is synchronous and needs
-a names-<culture>.txt seed list.
+a names-<culture>.txt seed list. Both POST name and the maps tab's
+world-options pass run their completion on the dedicated bounded LLM pool
+(routers.common.run_llm_off_pool, ticket 97) — never on the default worker
+threadpool the quick routes share.
 """
 
 from urllib.parse import quote
@@ -23,9 +26,10 @@ import llm_client
 import loregen
 import obsidian_vault
 import spine
-from routers.common import (campaign_lock_nowait,
+from routers.common import (LLMBusy, campaign_lock_nowait,
                             ensure_entities_migrated, require_campaign,
-                            store_errors, submit_campaign_job)
+                            run_llm_off_pool, store_errors,
+                            submit_campaign_job)
 from routers.review import ReviewBody, approve_items
 from spine import CampaignError, CampaignExists, CampaignNotFound
 
@@ -365,7 +369,7 @@ def post_entries(name: str, body: EntriesBody | None = None):
 
 
 @router.post("/api/campaign/{name}/lore/name")
-def post_name(name: str, body: NameBody):
+async def post_name(name: str, body: NameBody):
     d = require_campaign(name)
     culture = (body.culture or "").strip()
     if not culture:
@@ -379,9 +383,18 @@ def post_name(name: str, body: NameBody):
         raise HTTPException(
             status_code=422,
             detail=f"hint is {len(hint)} characters; limit is {HINT_MAX}")
-    llm_client.begin_run()  # this request gets its own (fresh) call ceiling
+
+    def generate():
+        # whole callable on the LLM pool thread: begin_run resets the
+        # thread-local call ceiling for THIS request, on the same thread
+        # that meters the complete() call below (ticket 97)
+        llm_client.begin_run()
+        return loregen.name_candidates(d, culture, body.count, hint)
+
     try:
-        names = loregen.name_candidates(d, culture, body.count, hint)
+        names = await run_llm_off_pool(generate)
+    except LLMBusy as e:  # the dedicated pool is full — refuse, not queue
+        raise HTTPException(status_code=503, detail=str(e))
     except loregen.FedOrRefused as e:
         raise HTTPException(status_code=422, detail=str(e))
     except llm_client.BudgetExceeded as e:
