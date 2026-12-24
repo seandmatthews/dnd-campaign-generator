@@ -596,7 +596,14 @@ def test_shipped_v011_updater_bridges_cleanly_into_current_template(
     probe.bind(("127.0.0.1", 0))
     free = probe.getsockname()[1]
     probe.close()
-    env = {**os.environ,
+    # A double-click hands update.cmd no PowerShell 7 module path. GitHub's
+    # steps run under pwsh, whose PSModulePath reaches Windows PowerShell
+    # 5.1 through python and cmd; 5.1 then loads pwsh's Archive module and
+    # the shipped scripts' Expand-Archive throws "Cannot find an overload
+    # for ExtractToDirectory" - ticket 89's empty unpack, not the bridge
+    # under test. Without the variable, 5.1 builds its own default.
+    env = {**{k: v for k, v in os.environ.items()
+              if k.upper() != "PSMODULEPATH"},
            "TEMP": str(scratch),
            "TMP": str(scratch),
            "CAMPAIGN_STUDIO_HOME": str(install),

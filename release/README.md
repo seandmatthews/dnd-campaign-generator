@@ -75,6 +75,13 @@ ticket first pinned the wrong one. That is why
 `studio/tests/fixtures/update-*.cmd` hold the shipped bytes themselves
 (pinned by SHA-256 in the test) and are `-text` in `.gitattributes`.
 
+**Tell v0.1.1 users to double-click `update.cmd`, never to start it from a
+PowerShell 7 terminal.** Both shipped scripts unpack with
+`Expand-Archive`; under pwsh's inherited `PSModulePath` that throws, the
+script does not notice, and it mirrors an empty folder over the app files
+(`llm.env`, `campaign-data`, `runtime` and `.update-backup` survive; the
+full exe reinstalls the app). v0.1.2 and later do not use it.
+
 **An edit above the last guard means re-padding.** Each guard must START
 at its byte, so the `rem` lines between the consent prompt and the guards
 are sized to make it so (a pad line is `rem `, any body, CRLF; a guard is

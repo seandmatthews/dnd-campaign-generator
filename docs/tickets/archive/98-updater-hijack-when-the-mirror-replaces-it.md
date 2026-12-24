@@ -176,6 +176,22 @@ files; the padding depends on the exact bytes above the guards).
   `test_an_interactive_update_pauses_before_the_self_copy_is_dropped`
   (a real interactive run).
 
+**CI follow-up (2026-12-23).** The first push (`8e51768`) was red on both
+Windows legs. The end-to-end legs run the shipped scripts, which still
+unpack with `Expand-Archive`, and that throws on the runner. Cause, which
+ticket 89 had left open: Actions steps run under PowerShell 7, whose
+`PSModulePath` is inherited through python and cmd by Windows PowerShell
+5.1; 5.1 then loads pwsh's `Microsoft.PowerShell.Archive`, which calls an
+`ExtractToDirectory` overload .NET Framework lacks. Reproduced locally
+under the runner's pwsh 7.6.11: the same two legs failed. They now drop
+`PSModulePath`, as a double-click would; no template changed.
+
+The bridge cannot help a v0.1.1 user who starts `update.cmd` from a
+PowerShell 7 terminal: the shipped script mirrors the empty unpack and
+the app files are deleted (seen in that reproduction). `llm.env`,
+`campaign-data`, `runtime` and `.update-backup` survive; the full exe
+repairs it. Double-clicking is safe - `release/README.md` says so.
+
 **Rehearsal against a freshly built payload (2026-12-23).** Payload:
 `python release/build_release.py --app-payload-only` with
 `GITHUB_REF_NAME=v0.1.2`, the CI release job's exact build —
