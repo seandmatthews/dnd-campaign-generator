@@ -82,6 +82,7 @@ from store import (
     RESOURCE_KEYS,
     RESOURCE_LEVELS,
     STATE_FILE,
+    configure_stdio,
     faction_map,
     places_of,
     read_shape_errors,
@@ -552,6 +553,7 @@ def apply_session_record(record, state):
 
 
 def main(argv):
+    configure_stdio()
     values, rest = split_argv(argv, "--state")
     state_path = values.get("--state", STATE_FILE)
     mode = None

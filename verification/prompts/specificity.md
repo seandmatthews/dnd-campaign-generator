@@ -14,6 +14,6 @@ TEXT:
 {{TEXT}}
 
 Output: a JSON array, nothing else:
-[{"rule": "specificity", "quote": "<exact generic sentence>", "rewrite": "<anchored version>", "note": "<justified | what the rewrite anchors>", "severity": "warning"}]
+[{"rule": "specificity", "quote": "<exact generic sentence>", "note": "<the anchored rewrite, or why the genericity is justified>", "severity": "warning"}]
 Empty array if nothing is generic. Never invent particulars the CONTEXT
 does not back — anchor with what exists or leave the sentence alone.
